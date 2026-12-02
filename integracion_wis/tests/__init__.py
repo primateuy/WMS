@@ -17,3 +17,4 @@ from . import test_recuperar_lineas
 from . import test_webhook_camion_grande
 from . import test_config_cache
 from . import test_cola_bajo_carga
+from . import test_reenvio_camion

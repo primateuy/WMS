@@ -848,6 +848,119 @@ Body: {body_str[:500]}"""
                 'notificacion_id': cola.id if cola else False,
             })
 
+    def _wis_saldo_mal_marcado(self, pedido, cajas):
+        """El saldo abierto del pedido que figura «preparado» o «despachado» sin que WIS lo haya
+        preparado, y tiene pendiente algo de lo que traen `cajas`. Se vuelve a «enviado» y es el
+        que recibe la preparación. None si no hay.
+
+        La búsqueda del saldo sólo mira los «enviado»: un saldo marcado de más no se encontraba
+        y la preparación caía en una operación hecha («está en estado 'done', no puede recibir
+        actualizaciones»). Producción, camión 23760 (01-12-2026): W-P-50207, saldo
+        181-A-962791 «despachado» y sin validar desde el 27-10.
+
+        Sólo si ninguna caja quedó registrada en ese saldo: si WIS ya le cargó algo, cargar otra
+        caja encima repetiría cantidades.
+        """
+        productos = {d.get('producto') for c in cajas or [] for d in c.get('detalles') or []
+                     if d.get('producto')}
+        if not productos:
+            return None
+        Picking = request.env['stock.picking'].sudo()
+        registrados = request.env['wis.preparacion.aplicada'].sudo().search(
+            [('pedido', '=', pedido)]).picking_id
+        for saldo in Picking.search([
+            ('codigo_unico', '=', pedido),
+            ('state', 'not in', ('done', 'cancel')),
+            ('wms_estado', 'in', ('preparado', 'despachado')),
+            ('picking_type_id.metodo_preparacion_wis', '=', True),
+        ], order='id'):
+            if saldo in registrados:
+                continue
+            pendientes = saldo.move_ids.filtered(
+                lambda m: m.state not in ('done', 'cancel') and m.product_id.codigo_unico in productos)
+            if not pendientes:
+                continue
+            anterior = saldo.wms_estado
+            saldo.with_context(skip_wms_integration=True).write({'wms_estado': 'enviado'})
+            self._ilog({
+                'fecha': fields.Datetime.now(), 'nivel': 'warning', 'modelo': 'stock.picking',
+                'texto': (f"{pedido}: el saldo {saldo.name} figuraba «{anterior}» sin estar hecho ni "
+                          f"tener cajas de WIS; vuelve a «enviado» y recibe la preparación."),
+                'picking_id': saldo.id, 'resultado': 'exito',
+            })
+            return saldo
+        return None
+
+    def _wis_registrar_cajas_de_reenvio(self, pedido, cajas):
+        """Registra las `cajas` de una preparación que era un reenvío (todo lo que traen ya estaba
+        hecho en el pedido) en la última operación hecha del pedido que tiene esos productos.
+
+        Sin el registro, el despacho de esas cajas no encontraba ninguna operación y fallaba con
+        «No hay ninguna operación preparada … con los contenedores de este despacho»: producción,
+        camión 23760 (01-12-2026), 15 pedidos con la unidad ya hecha en octubre. Si esa operación
+        ya estaba despachada, las cajas quedan despachadas: el despacho es un reenvío también.
+        """
+        if not cajas:
+            return
+        productos = {d.get('producto') for c in cajas for d in c.get('detalles') or []
+                     if d.get('producto')}
+        hechas = request.env['stock.picking'].sudo().search([
+            ('codigo_unico', '=', pedido), ('state', '=', 'done'),
+            ('wms_estado', 'not in', ('sin_enviar', 'no_integrado')),
+        ], order='id desc')
+        operacion = hechas.filtered(lambda p: any(
+            m.state == 'done' and m.product_id.codigo_unico in productos for m in p.move_ids))[:1]
+        if not operacion:
+            return
+        self._wis_registrar_aplicados(pedido, cajas, operacion)
+        if operacion.wms_estado == 'despachado':
+            claves = [self._wis_clave_contenedor(c) for c in cajas]
+            request.env['wis.preparacion.aplicada'].sudo().search([
+                ('pedido', '=', pedido), ('contenedor', 'in', claves), ('picking_id', '=', operacion.id),
+                ('despachado', '=', False)]).write({'despachado': True})
+
+    def _wis_compensar_salida_ya_entregada(self, picking):
+        """Saca del paquete lo que `picking` dejó en su destino cuando la entrega siguiente ya
+        estaba hecha, hasta cubrir el negativo suelto de ese producto en esa ubicación.
+
+        Pasa cuando WIS prepara mercadería cuya entrega a la tienda Odoo ya había validado antes
+        (despachos sin preparar, reenvíos de camiones perdidos): la entrega dejó la salida en
+        negativo sin paquete y la preparación la repone dentro de la caja de WIS. El total es el
+        mismo, pero como positivo con paquete y negativo sin paquete no se compensan, y ninguna
+        entrega va a sacar esa caja. Producción, camión 23760 (01-12-2026): 149 unidades en 47
+        cajas de las salidas de POLO. Sólo mueve quants dentro de la misma ubicación: no cambia
+        el stock ni la valuación.
+        """
+        Quant = request.env['stock.quant'].sudo()
+        compensado = []
+        for ml in picking.move_line_ids.filtered(lambda l: l.state == 'done' and l.result_package_id):
+            destinos = ml.move_id.move_dest_ids
+            if not destinos or destinos.filtered(lambda d: d.state not in ('done', 'cancel')):
+                continue
+            dominio = [('product_id', '=', ml.product_id.id), ('location_id', '=', ml.location_dest_id.id),
+                       ('lot_id', '=', ml.lot_id.id or False)]
+            negativo = -sum(Quant.search(dominio + [('package_id', '=', False),
+                                                    ('quantity', '<', 0)]).mapped('quantity'))
+            en_caja = sum(Quant.search(dominio + [('package_id', '=', ml.result_package_id.id),
+                                                  ('quantity', '>', 0)]).mapped('quantity'))
+            cantidad = min(ml.quantity, negativo, en_caja)
+            if cantidad <= 0:
+                continue
+            Quant._update_available_quantity(ml.product_id, ml.location_dest_id, -cantidad,
+                                             lot_id=ml.lot_id or None, package_id=ml.result_package_id)
+            Quant._update_available_quantity(ml.product_id, ml.location_dest_id, cantidad,
+                                             lot_id=ml.lot_id or None)
+            compensado.append(f"{ml.product_id.codigo_unico or ml.product_id.display_name}: "
+                              f"{cantidad:g} de {ml.result_package_id.name}")
+        if compensado:
+            self._ilog({
+                'fecha': fields.Datetime.now(), 'nivel': 'info', 'modelo': 'stock.picking',
+                'texto': (f"{picking.name}: la entrega a la tienda ya estaba hecha; lo preparado se "
+                          f"saca de la caja para compensar el negativo de {picking.location_dest_id.display_name}."),
+                'picking_id': picking.id, 'resultado': 'exito', 'detalle': ' | '.join(compensado),
+            })
+        return compensado
+
     def _wis_control_receptor(self, picking):
         """El e-Remito exige el receptor. Con «Es receptor» desmarcado Uruware lo rechaza
         («omite encabezado y/o receptor»): se avisa antes de emitir, con lo que hay que corregir.
@@ -1851,6 +1964,9 @@ Body: {body_str[:500]}"""
                 ('wms_estado', '=', 'enviado'),
             ], order='id', limit=1)
             if not picking:
+                # Saldo abierto marcado «preparado»/«despachado» sin que WIS lo haya preparado.
+                picking = self._wis_saldo_mal_marcado(nombre_pedido, cajas_nuevas)
+            if not picking:
                 # Sin saldo procesable: search general (excluye internas/sin enviar). Si solo
                 # existe el preparado/done, el bloque de validación de abajo da el error claro.
                 picking = request.env['stock.picking'].sudo().search(
@@ -2020,7 +2136,9 @@ Body: {body_str[:500]}"""
 
                 if reenvio:
                     # Todo lo de la caja ya estaba hecho en otra operación del pedido: el saldo
-                    # queda como estaba y no es un error.
+                    # queda como estaba y no es un error. Las cajas quedan registradas en esa
+                    # operación para que el despacho las encuentre.
+                    self._wis_registrar_cajas_de_reenvio(nombre_pedido, contenedores_prep)
                     self._ilog({
                         'fecha': fields.Datetime.now(),
                         'nivel': 'info',
@@ -2107,6 +2225,7 @@ Body: {body_str[:500]}"""
                     "Picking %s preparado por WMS y validado (fecha=%s)",
                     picking.name, fecha_preparacion,
                 )
+                self._wis_compensar_salida_ya_entregada(picking)
                 avisos = getattr(self, '_wis_avisos_preparada', None) or []
                 self._wis_avisos_preparada = []
                 reenvios = getattr(self, '_wis_reenvios_preparada', None) or []
