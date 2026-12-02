@@ -151,6 +151,11 @@ class WisNotificacion(models.Model):
     despachado_ids = fields.Many2many(
         'stock.picking', 'wis_notificacion_picking_rel', 'notificacion_id', 'picking_id',
         string="Operaciones despachadas", readonly=True)
+    despachado_previo_ids = fields.Many2many(
+        'stock.picking', 'wis_notificacion_picking_previo_rel', 'notificacion_id', 'picking_id',
+        string="Despachadas en corridas anteriores", readonly=True,
+        help="Lo que esta notificación ya había despachado cuando se reprocesó. El reproceso no "
+             "avanza sus entregas: ya se avanzaron en esa corrida (ver `_preparar_entregas`).")
     entregas_total = fields.Integer(string="Entregas a tienda", readonly=True)
     entregas_hechas = fields.Integer(string="Entregas avanzadas", readonly=True)
     entregas_pendientes = fields.Text(
@@ -351,15 +356,37 @@ class WisNotificacion(models.Model):
         self._terminar(errores)
         return True
 
-    def _preparar_entregas(self, confirmar=True):
+    def _preparar_entregas(self, confirmar=True, solo_nuevos=True):
         """Pasa a la fase de entregas con la lista de las que hay que avanzar.
 
         Se confirma enseguida: si no, un corte durante las entregas volvía la notificación a la
         fase de pedidos y la corrida siguiente arrancaba otra vez de cero.
+
+        Con `solo_nuevos` (el procesamiento normal y el reproceso) sólo cuentan las operaciones
+        que despachó ESTA corrida: lo despachado en una corrida anterior ya avanzó sus entregas.
+        Producción, 02-12-2026: el reproceso de la notificación 1986 (camión 23760) validó los
+        12 saldos de entrega que la primera corrida había dejado, con 324 unidades de cajas que
+        ya habían salido: doble despacho al tránsito de 12 sucursales. Para volver a intentar
+        entregas que fallaron está «Avanzar entregas» (`solo_nuevos=False`).
         """
         self.ensure_one()
-        hechos = self.despachado_ids.sudo()._wis_movimientos_despachados()
+        despachados = self.despachado_ids.sudo()
+        if solo_nuevos:
+            despachados -= self.despachado_previo_ids
+        hechos = despachados._wis_movimientos_despachados()
         entregas = self.env['stock.picking'].sudo()._wis_entregas_a_avanzar(hechos)
+        if solo_nuevos and self.despachado_previo_ids:
+            previas = self.env['stock.picking'].sudo()._wis_entregas_a_avanzar(
+                self.despachado_previo_ids.sudo()._wis_movimientos_despachados()) - entregas
+            if previas:
+                self.env['wms.integracion.log'].sudo().create({
+                    'fecha': fields.Datetime.now(), 'nivel': 'warning', 'modelo': 'stock.picking',
+                    'proceso': 'confirmacionPedido',
+                    'texto': _("Reproceso de la notificación %(n)s: no se avanzan %(c)s entrega(s) "
+                               "pendientes de lo despachado en una corrida anterior. Si de verdad "
+                               "faltan, usar «Avanzar entregas».", n=self.numero_interfaz, c=len(previas)),
+                    'resultado': 'omitido', 'detalle': ', '.join(previas.mapped('name')),
+                })
         self.write({
             'fase': 'cadena',
             'entregas_pendientes': json.dumps(entregas.ids),
@@ -482,6 +509,9 @@ class WisNotificacion(models.Model):
         for rec in self.filtered(lambda r: r.estado in ('con_errores', 'error', 'hecho')):
             datos = json.loads(rec.payload or '{}')
             datos = datos.get(rec.tipo) or datos.get(rec.tipo[:1].upper() + rec.tipo[1:]) or {}
+            if rec.despachado_ids:
+                # Lo ya despachado no vuelve a avanzar sus entregas (ver `_preparar_entregas`).
+                rec.despachado_previo_ids = [(4, pid) for pid in rec.despachado_ids.ids]
             rec.write({'estado': 'pendiente', 'fase': 'pedidos', 'errores': False, 'pedidos_hechos': 0,
                        'pendientes': json.dumps(self._pedidos_de(rec.tipo, datos)),
                        'entregas_pendientes': '[]', 'entregas_total': 0, 'entregas_hechas': 0,
@@ -503,7 +533,7 @@ class WisNotificacion(models.Model):
         if not candidatas:
             raise UserError(_("No hay despachos con entregas para avanzar en lo seleccionado."))
         for rec in candidatas:
-            rec._preparar_entregas(confirmar=False)
+            rec._preparar_entregas(confirmar=False, solo_nuevos=False)
             rec.write({'estado': 'pendiente', 'errores': False, 'pendientes': '[]'})
         self._disparar_cron()
         return {
