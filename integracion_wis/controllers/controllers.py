@@ -2384,7 +2384,9 @@ Body: {body_str[:500]}"""
         - Con Detalles[].CantidadAnulada > 0: anulación PARCIAL por producto (reduce
           product_uom_qty, libera/reajusta la reserva, acumula wis_cantidad_anulada). Si tras
           procesar todas las líneas quedan en 0, se cancela la operación completa.
-        - Sin cantidades (sin detalles o todas en 0): anulación TOTAL (compat. histórica).
+        - Sin detalles: anulación TOTAL (compat. histórica).
+        - Con detalles pero todos en 0: no se anula nada (se registra como omitido).
+        - Cantidad mayor al saldo: se anula el saldo y se registra el excedente.
 
         Verifica picking_type_id.metodo_cancelacion_wis (si False, warning y continuar). No
         re-notifica a WIS (skip_wms_integration). Mapeo por producto (codigo_unico); múltiples
@@ -2436,10 +2438,14 @@ Body: {body_str[:500]}"""
             # Spec 4.3 paso 1: buscar por codigo_unico, luego name, luego idPedidoWMS.
             # Excluir 'no_integrado' (operaciones internas que comparten el código del
             # paso WIS anterior): la anulación debe resolver al picking que integra.
+            # Un mismo código puede tener varias operaciones (el pedido y sus saldos): se
+            # anula sobre la que sigue abierta. Sólo si no hay ninguna abierta se toma otra,
+            # para que el aviso de «ya validado / ya cancelado» siga saliendo.
+            dominio_codigo = [('codigo_unico', '=', nombre_pedido),
+                              ('wms_estado', 'not in', ('sin_enviar', 'no_integrado'))]
             picking = request.env['stock.picking'].sudo().search(
-                [('codigo_unico', '=', nombre_pedido),
-                 ('wms_estado', 'not in', ('sin_enviar', 'no_integrado'))], limit=1
-            )
+                dominio_codigo + [('state', 'not in', ('done', 'cancel'))], order='id', limit=1
+            ) or request.env['stock.picking'].sudo().search(dominio_codigo, order='id', limit=1)
             if not picking:
                 picking = request.env['stock.picking'].sudo().search(
                     [('name', '=', nombre_pedido)], limit=1
@@ -2508,6 +2514,29 @@ Body: {body_str[:500]}"""
                     mapa_anular[prod] = mapa_anular.get(prod, 0) + cant
 
             numero_interfaz = getattr(self, '_wis_numero_interfaz', 0)
+
+            # Detalles que llegan todos en 0 NO son una anulación total: no anulan nada.
+            # Producción, 02-12-2026: WIS repitió anulaciones ya hechas con CantidadAnulada 0
+            # en todas las líneas y Odoo canceló 801 operaciones enteras (~69.000 u. que WIS
+            # seguía preparando). La anulación total es sólo la que viene SIN detalles.
+            if detalles and not mapa_anular:
+                _logger.warning(
+                    "[WIS] pedidosAnulados | %s: todas las líneas con cantidad anulada 0; "
+                    "no se anula nada.", picking.name)
+                self._ilog({
+                    'fecha': fields.Datetime.now(),
+                    'nivel': 'warning',
+                    'modelo': 'stock.picking',
+                    'texto': (f"pedidosAnulados: {picking.name} sin cantidades a anular "
+                              f"(todas las líneas en 0). No se anula nada."),
+                    'picking_id': picking.id,
+                    'resultado': 'omitido',
+                    'detalle': f"Pedido WIS: {nombre_pedido} | Líneas: {len(detalles)}",
+                    'payload_webhook': json.dumps(pedido_data, ensure_ascii=False, indent=2),
+                })
+                self._wis_marcar_aplicado(clave_aplicado)
+                continue
+
             try:
                 if mapa_anular:
                     # Anulación PARCIAL de demanda (puede terminar en cancelación total si
@@ -2680,11 +2709,17 @@ Body: {body_str[:500]}"""
 
             capacidad_total = sum(max(m.product_uom_qty - qty_proc(m), 0.0) for m in moves)
             if cant_anular > capacidad_total + 1e-6:  # VAL-03 / VAL-04
+                # WIS anuló más de lo que Odoo tiene pendiente: se anula todo el saldo (Odoo
+                # queda como WIS) y se deja registrado el excedente. Antes se rechazaba la línea
+                # y el saldo quedaba vivo en Odoo con la línea ya anulada en WIS.
                 self._log_anulacion_error(
                     picking, f"VAL-03: cantidad anulada {cant_anular} supera el saldo anulable "
                              f"{capacidad_total} del producto '{producto_cod}' en {picking.name}. "
-                             f"No se procesa esa línea.", pedido_data)
-                continue
+                             f"Se anula el saldo; excedente {cant_anular - capacidad_total:g} "
+                             f"sin aplicar.", pedido_data)
+                cant_anular = capacidad_total
+                if cant_anular <= 0:
+                    continue
 
             original = sum(m.wis_cantidad_original or 0.0 for m in moves)
             restante = cant_anular
@@ -3191,335 +3226,187 @@ Body: {body_str[:500]}"""
     def _handle_consulta_stock(self, data):
         pass
 
+    def _wis_referencias_de_agenda(self, agenda):
+        """Códigos de recepción (W-R-…) que WIS confirmó con esa agenda.
+
+        WIS no siempre completa `serializado` en el almacenamiento: manda la agenda y la
+        etiqueta. La agenda sí viene en la confirmacionRecepcion, junto con sus referencias.
+        Producción 15-10/02-12-2026: 101 de 160 almacenamientos llegaron sin serializado."""
+        if not agenda:
+            return []
+        logs = request.env['wis.webhook.log'].sudo().search([
+            ('tipo', '=', 'confirmacionRecepcion'),
+            ('request', 'ilike', f'"Agenda": {agenda},'),
+        ], order='id desc')
+        codigos = []
+        for log in logs:
+            try:
+                cuerpo = json.loads(log.request or '{}')
+            except ValueError:
+                continue
+            conf = cuerpo.get('ConfirmacionRecepcion') or cuerpo.get('confirmacionRecepcion') or {}
+            if str(conf.get('Agenda') or conf.get('agenda') or '') != str(agenda):
+                continue
+            for ref in conf.get('Referencias') or conf.get('referencias') or []:
+                cod = ref.get('NumeroReferencia') or ref.get('numeroReferencia')
+                if cod and cod not in codigos:
+                    codigos.append(cod)
+        return codigos
+
     def _handle_almacenamiento(self, data):
-        """Spec sección 5: WIS guardó físicamente la mercadería en depósito.
+        """Spec sección 5: WIS guardó físicamente la mercadería en depósito (Entrada → Existencias).
 
-        Corresponde al movimiento interno Entrada → Existencias. Llega después del
-        confirmacionRecepcion correspondiente — el picking de recepción ya estará
-        validado (state=done).
+        WIS manda UN aviso por etiqueta guardada, no uno por recepción. Cada aviso pasa a
+        Existencias sólo lo que trae; lo que falta queda en un saldo de la misma operación,
+        con el mismo código, para los avisos siguientes.
 
-        Paso 1: buscar el picking de recepción (IMPO) por Serializado / name.
-        Paso 2: obtener la OC desde purchase_id; buscar el picking interno (INT)
-                relacionado con esa OC en estado pendiente.
-        Paso 3: mapear cantidades por producto y asignar lotes desde Identificador
-                / Vencimiento.
-        Paso 4: validar el picking interno con skip_wms_integration=True (sin
-                backorder; la diferencia es crossdocking).
+        1. Recepciones: el `serializado` (código W-R-…) o, si no viene, las referencias de la
+           confirmacionRecepcion con la misma `agenda`.
+        2. Operaciones de guardado: las abiertas con esos códigos que salen de la Entrada de la
+           recepción (traslados internos y, en crossdock, la «Entrega» del sobrante).
+        3. Por producto, en orden de id, se marca como hecha la cantidad almacenada.
+        4. Se valida cada operación tocada; lo no marcado queda en el saldo.
         """
-        from datetime import datetime
-
-        serializado    = data.get('serializado', '') or data.get('numeroSerializado', '')
-        codigo_agente  = data.get('codigoAgente', '')
-        detalles       = data.get('detalles', []) or []
-
-        if not serializado:
-            raise ValueError("Almacenamiento sin 'serializado' / 'numeroSerializado'.")
-        if not detalles:
-            raise ValueError(f"Almacenamiento '{serializado}' sin detalles.")
-
-        # Todos los logs de este almacenamiento se identifican por el código de la recepción.
-        self._wis_codigo_actual = serializado
-
-        # Paso 1: buscar picking de recepción
-        # Excluir 'no_integrado' (operaciones internas que comparten el código del paso
-        # WIS anterior): el almacenamiento debe resolver al picking que integra.
-        picking_imp = request.env['stock.picking'].sudo().search(
-            [('codigo_unico', '=', serializado),
-             ('wms_estado', 'not in', ('sin_enviar', 'no_integrado'))], limit=1
-        )
-        if not picking_imp:
-            picking_imp = request.env['stock.picking'].sudo().search(
-                [('name', '=', serializado)], limit=1
-            )
-        if not picking_imp:
-            msg = f"almacenamiento: no se encontró picking de recepción para '{serializado}'."
-            _logger.error("[WIS] %s", msg)
-            self._ilog({
-                'fecha': fields.Datetime.now(),
-                'nivel': 'error',
-                'modelo': 'stock.picking',
-                'texto': msg,
-                'picking_id': False,
-                'resultado': 'error',
-                'detalle': f"CodigoAgente: {codigo_agente}",
-                'payload_webhook': json.dumps(data, ensure_ascii=False, indent=2),
-            })
-            raise ValueError(msg)
-
-        if picking_imp.state != 'done':
-            msg = (
-                f"almacenamiento: picking de recepción '{picking_imp.name}' está en "
-                f"state='{picking_imp.state}', se espera 'done'."
-            )
-            _logger.error("[WIS] %s", msg)
-            self._ilog({
-                'fecha': fields.Datetime.now(),
-                'nivel': 'error',
-                'modelo': 'stock.picking',
-                'texto': msg,
-                'picking_id': picking_imp.id,
-                'resultado': 'error',
-                'detalle': f"State actual: {picking_imp.state}",
-            })
-            raise ValueError(msg)
-
-        # Paso 2: obtener grupo de abastecimiento y picking interno.
-        # Usamos group_id (procurement group) en lugar de purchase_id: stock.picking.purchase_id
-        # es un related no-stored (move_ids.purchase_line_id.order_id) que no resuelve cuando los
-        # moves del INT chained no heredaron purchase_line_id de su move_orig. group_id en cambio
-        # se propaga toda la cadena IMPO→INT.
-        group = picking_imp.group_id
-        purchase = picking_imp.purchase_id  # solo para mensajes de log
+        serializado = data.get('serializado', '') or data.get('numeroSerializado', '')
+        agenda = data.get('agenda')
+        codigo_agente = data.get('codigoAgente', '')
+        detalles = data.get('detalles', []) or []
         Picking = request.env['stock.picking'].sudo()
-        loc_dest = picking_imp.location_dest_id.id
-        # "Lo que se está enviando" = el código WIS del serializado. El interno de guardado adquiere
-        # el codigo_unico de la recepción, que normalmente ES el serializado; se contemplan ambos
-        # por si la recepción se resolvió por `name` (su código propio puede diferir del serializado).
-        codigos_match = [c for c in {serializado, picking_imp.codigo_unico} if c]
 
-        # Lookup PRIMARIO (garantía dura): el/los interno(s) cuyo `codigo_unico` ES el que se está
-        # enviando. El código MANDA sobre group_id/ubicación: en flujos ruteados el movimiento de
-        # guardado no siempre está en el mismo procurement group de la recepción ni arranca en su
-        # ubicación dest, así que esos NO se usan como filtro duro (agarraban el picking equivocado),
-        # solo para DESEMPATAR. Contrastar el código es lo que evita validar por error un crosspick
-        # de otro pedido (código W-P-…) o una operación de mercadería preparada. Incluye 'done'
-        # porque el almacenamiento puede llegar después de que la cascada validó el interno.
-        picking_int = request.env['stock.picking']
-        if codigos_match:
-            candidatos = Picking.search([
-                ('picking_type_id.code', '=', 'internal'),
-                ('codigo_unico', 'in', codigos_match),
-                ('state', '!=', 'cancel'),
-            ], order='id desc')
-            if len(candidatos) > 1:
-                # Desempate: el movimiento de guardado real arranca en la Entrada de la recepción.
-                preferidos = candidatos.filtered(lambda p: p.location_id.id == loc_dest)
-                picking_int = (preferidos or candidatos)[:1]
-            else:
-                picking_int = candidatos[:1]
+        codigos = [serializado] if serializado else self._wis_referencias_de_agenda(agenda)
+        if not codigos:
+            raise ValueError(
+                f"Almacenamiento sin 'serializado' y sin recepción confirmada para la agenda "
+                f"'{agenda}'.")
+        if not detalles:
+            raise ValueError(f"Almacenamiento '{serializado or agenda}' sin detalles.")
+        self._wis_codigo_actual = codigos[0]
 
-        # FALLBACK SIN código: el interno aún no adquirió `codigo_unico` (propagación pendiente / E2E).
-        # Se RESTRINGE a internos sin código o con el de la recepción — NUNCA uno con código ajeno
-        # (W-P- de otro pedido) — para no validar por error una operación de mercadería preparada /
-        # despacho. Estados abiertos (sin 'done') para no tocar un interno ajeno ya validado.
-        if not picking_int and group:
-            picking_int = Picking.search([
-                ('group_id', '=', group.id),
-                ('picking_type_id.code', '=', 'internal'),
-                ('codigo_unico', 'in', [False, ''] + codigos_match),
-                ('state', 'in', ('waiting', 'confirmed', 'assigned')),
-                ('location_id', '=', loc_dest),
-            ], order='id desc')[:1]
-
-        if not picking_int:
-            picking_int = picking_imp.move_ids.move_dest_ids.picking_id.filtered(
-                lambda p: p.picking_type_id.code == 'internal'
-                and (not p.codigo_unico or p.codigo_unico in codigos_match)
-                and p.state in ('waiting', 'confirmed', 'assigned')
-                and p.location_id.id == loc_dest
-            ).sorted('id')[-1:]
-
-        if not picking_int:
-            ref = purchase.name if purchase else (group.name if group else '—')
-            msg = (
-                f"almacenamiento: no se encontró picking interno (Entrada→Existencias) para "
-                f"la recepción '{picking_imp.name}' (ref '{ref}'), ni por group_id ni por la "
-                f"cadena de movimientos."
-            )
+        # Paso 1: la recepción ya recibida (no su saldo pendiente, que comparte el código).
+        recepciones = Picking.search([
+            ('codigo_unico', 'in', codigos),
+            ('wms_estado', 'not in', ('sin_enviar', 'no_integrado')),
+            ('picking_type_id.code', '=', 'incoming'),
+        ], order='id')
+        if not recepciones and serializado:
+            recepciones = Picking.search([('name', '=', serializado),
+                                          ('picking_type_id.code', '=', 'incoming')])
+        recibidas = recepciones.filtered(lambda p: p.state == 'done')
+        if not recibidas:
+            msg = (f"almacenamiento: ninguna recepción recibida (done) para "
+                   f"{', '.join(codigos)}" + (f" (agenda {agenda})" if agenda else '') + ".")
             _logger.error("[WIS] %s", msg)
             self._ilog({
-                'fecha': fields.Datetime.now(),
-                'nivel': 'error',
-                'modelo': 'stock.picking',
-                'texto': msg,
-                'picking_id': picking_imp.id,
-                'resultado': 'error',
-                'detalle': f"Grupo: {group.name if group else '(vacío)'} | Recepción: {picking_imp.name}",
-            })
-            raise ValueError(msg)
-
-        # Si el interno correcto (mismo codigo_unico) ya fue validado por la cascada antes de
-        # llegar el almacenamiento, NO se re-procesan cantidades ni se re-valida: solo se registra
-        # el log en el picking CORRECTO (identificado por código), para dejar traza sin efectos.
-        if picking_int.state == 'done':
-            _logger.info(
-                "[WIS] almacenamiento | picking interno %s (codigo_unico=%s) ya estaba 'done'; "
-                "se registra el log sin re-procesar.", picking_int.name, picking_int.codigo_unico,
-            )
-            self._ilog({
-                'fecha': fields.Datetime.now(),
-                'nivel': 'info',
-                'modelo': 'stock.picking',
-                'texto': (
-                    f"almacenamiento: picking interno {picking_int.name} ya validado "
-                    f"(recepción origen: {picking_imp.name}); log registrado sin re-procesar."
-                ),
-                'picking_id': picking_int.id,
-                'resultado': 'exito',
-                'detalle': f"State: done | Código: {picking_int.codigo_unico or '—'}",
+                'fecha': fields.Datetime.now(), 'nivel': 'error', 'modelo': 'stock.picking',
+                'texto': msg, 'picking_id': recepciones[:1].id or False, 'resultado': 'error',
+                'detalle': f"Recepciones: {recepciones.mapped('name')} | CodigoAgente: {codigo_agente}",
                 'payload_webhook': json.dumps(data, ensure_ascii=False, indent=2),
             })
-            return
+            raise ValueError(msg)
+        entradas = recibidas.location_dest_id
+        codigos_match = list(dict.fromkeys(codigos + recibidas.mapped('codigo_unico')))
 
-        # Paso 3: mapear cantidades por producto y asignar lotes/vencimientos
-        cant_por_codigo = {}
-        lote_por_codigo = {}
-        venc_por_codigo = {}
+        # Paso 2: operaciones de guardado abiertas (incluye los saldos de avisos anteriores).
+        guardados = Picking.search([
+            ('codigo_unico', 'in', codigos_match),
+            ('picking_type_id.code', 'in', ('internal', 'outgoing')),
+            ('location_id', 'in', entradas.ids),
+            ('state', 'in', ('waiting', 'confirmed', 'assigned')),
+        ], order='id')
+        if not guardados:
+            hechos = Picking.search([
+                ('codigo_unico', 'in', codigos_match),
+                ('picking_type_id.code', 'in', ('internal', 'outgoing')),
+                ('location_id', 'in', entradas.ids), ('state', '=', 'done')], order='id desc', limit=1)
+            msg = (f"almacenamiento: sin operación de guardado abierta para {', '.join(codigos_match)}"
+                   + (f"; la última ({hechos.name}) ya está validada." if hechos else "."))
+            self._ilog({
+                'fecha': fields.Datetime.now(), 'nivel': 'info' if hechos else 'error',
+                'modelo': 'stock.picking', 'texto': msg, 'picking_id': hechos.id or False,
+                'resultado': 'exito' if hechos else 'error',
+                'detalle': f"Recepciones: {recibidas.mapped('name')}",
+                'payload_webhook': json.dumps(data, ensure_ascii=False, indent=2),
+            })
+            if hechos:
+                return
+            raise ValueError(msg)
+
+        # Paso 3: repartir lo almacenado por producto entre los movimientos abiertos.
+        pendiente = {}
         for det in detalles:
             cod = det.get('producto', '')
             cant = det.get('cantidadAlmacenada', 0) or 0
-            identificador = (det.get('identificador') or '').strip()
-            vencimiento = det.get('vencimiento', '')
-            if not cod or cant <= 0:
+            if cod and cant > 0:
+                pendiente[cod] = pendiente.get(cod, 0) + cant
+        recibido = dict(pendiente)
+
+        a_marcar = {}  # move -> cantidad
+        for move in guardados.move_ids.filtered(
+                lambda m: m.state not in ('done', 'cancel')).sorted('id'):
+            cod = move.product_id.codigo_unico
+            resto = pendiente.get(cod, 0)
+            if resto <= 0:
                 continue
-            cant_por_codigo[cod] = cant_por_codigo.get(cod, 0) + cant
-            if identificador and identificador != '*':
-                # Si llega más de una línea por producto con distintos identificadores,
-                # se queda con el primero (el handler de spec 5 no contempla split por lote).
-                lote_por_codigo.setdefault(cod, identificador)
-            if vencimiento:
-                venc_por_codigo.setdefault(cod, vencimiento)
+            tomar = min(resto, move.product_uom_qty)
+            if tomar > 0:
+                a_marcar[move] = tomar
+                pendiente[cod] = resto - tomar
 
-        # Procesar moves del picking interno en orden ascendente de id (spec 5.4 paso 3).
-        moves_int = picking_int.move_ids.sorted('id')
-        avisos = []
-        for move in moves_int:
-            cod_prod = move.product_id.codigo_unico
-            cant_alm = cant_por_codigo.get(cod_prod, 0)
-            if cant_alm <= 0:
-                # Producto no presente en este almacenamiento — se deja qty_done=0
-                # (la conciliación con la recepción es crossdocking, spec 5.4 paso 4).
-                continue
-
-            if cant_alm > move.product_uom_qty:
-                _logger.warning(
-                    "[WIS] almacenamiento | %s: cantidad %s supera demanda %s en move %s. "
-                    "Se trunca al máximo.",
-                    cod_prod, cant_alm, move.product_uom_qty, move.id,
-                )
-                avisos.append(
-                    f"{cod_prod}: almacenado={cant_alm} > demanda={move.product_uom_qty}"
-                )
-                cant_alm = move.product_uom_qty
-
-            # Resolver lote si el producto maneja tracking y llegó identificador
-            lote_id = False
-            lote_codigo = lote_por_codigo.get(cod_prod)
-            venc_str = venc_por_codigo.get(cod_prod)
-            if lote_codigo and move.product_id.tracking in ('lot', 'serial'):
-                lote = request.env['stock.lot'].sudo().search([
-                    ('name', '=', lote_codigo),
-                    ('product_id', '=', move.product_id.id),
-                    ('company_id', '=', picking_int.company_id.id),
-                ], limit=1)
-                if not lote:
-                    lote_vals = {
-                        'name': lote_codigo,
-                        'product_id': move.product_id.id,
-                        'company_id': picking_int.company_id.id,
-                    }
-                    if venc_str:
-                        try:
-                            lote_vals['expiration_date'] = datetime.strptime(venc_str, '%d/%m/%Y')
-                        except ValueError:
-                            _logger.warning(
-                                "[WIS] almacenamiento | vencimiento '%s' no parseable para lote %s",
-                                venc_str, lote_codigo,
-                            )
-                    lote = request.env['stock.lot'].sudo().create(lote_vals)
-                lote_id = lote.id
-
-            # Asignar cantidades a las move_lines
-            cant_restante = cant_alm
-            for ml in move.move_line_ids.sorted('id'):
-                if cant_restante <= 0:
-                    ml.sudo().quantity = 0
-                    continue
-                capacidad = ml.quantity_product_uom or move.product_uom_qty
-                asignar = min(capacidad, cant_restante)
-                update_vals = {'quantity': asignar}
-                if lote_id:
-                    update_vals['lot_id'] = lote_id
-                ml.sudo().write(update_vals)
-                cant_restante -= asignar
-
-            # Si no había move_line pero hay que asignar, crear una.
-            if not move.move_line_ids and cant_restante > 0:
-                ml_vals = {
-                    'move_id': move.id,
-                    'product_id': move.product_id.id,
-                    'product_uom_id': move.product_uom.id,
-                    'location_id': move.location_id.id,
-                    'location_dest_id': move.location_dest_id.id,
-                    'quantity': cant_restante,
-                    'picking_id': picking_int.id,
-                }
-                if lote_id:
-                    ml_vals['lot_id'] = lote_id
-                request.env['stock.move.line'].sudo().create(ml_vals)
-
-        # Punto 2: marcar origen WIS y propagar location/panel si vienen en payload.
-        almacen_vals = {'wms_origen': 'almacenamiento'}
-        wis_loc = data.get('locationID') or data.get('LocationID') or data.get('location_id')
-        wis_panel = data.get('panelID') or data.get('PanelID') or data.get('panel_id')
-        if wis_loc:
-            almacen_vals['wis_location_id'] = str(wis_loc)
-        if wis_panel:
-            almacen_vals['wis_panel_id'] = str(wis_panel)
-        picking_int.with_context(skip_wms_integration=True).sudo().write(almacen_vals)
-
-        # Punto 4: autocompletar document_type antes de validar (si aplica CFE).
-        picking_int.sudo()._wis_complete_document_type()
-
-        # Paso 4: validar el picking interno (sin backorder)
-        try:
-            if picking_int.state in ('waiting', 'confirmed'):
-                picking_int.sudo().action_assign()
-            res = picking_int.with_context(
-                skip_wms_integration=True,
-                skip_backorder=True,
-            ).sudo().button_validate()
-            if isinstance(res, dict) and res.get('res_model') == 'stock.backorder.confirmation':
-                backorder_wiz = (
-                    request.env['stock.backorder.confirmation']
-                    .with_context(**res.get('context', {}))
-                    .sudo()
-                    .create({})
-                )
-                backorder_wiz.process_cancel_backorder()
-        except Exception as e:
-            _logger.exception(
-                "[WIS] almacenamiento | error al validar picking interno %s: %s",
-                picking_int.name, e,
-            )
+        avisos = [f"{cod}: {cant:g} sin operación de guardado pendiente"
+                  for cod, cant in pendiente.items() if cant > 0]
+        if not a_marcar:
+            msg = (f"almacenamiento: ningún producto del aviso está pendiente de guardar en "
+                   f"{', '.join(guardados.mapped('name'))}.")
             self._ilog({
-                'fecha': fields.Datetime.now(),
-                'nivel': 'error',
-                'modelo': 'stock.picking',
-                'texto': (
-                    f"almacenamiento: error validando picking interno {picking_int.name}"
-                ),
-                'picking_id': picking_int.id,
-                'resultado': 'error',
-                'detalle': str(e),
+                'fecha': fields.Datetime.now(), 'nivel': 'error', 'modelo': 'stock.picking',
+                'texto': msg, 'picking_id': guardados[:1].id, 'resultado': 'error',
+                'detalle': ' | '.join(avisos),
                 'payload_webhook': json.dumps(data, ensure_ascii=False, indent=2),
             })
-            raise
+            raise ValueError(msg)
+
+        # Paso 4: validar cada operación tocada con SÓLO lo marcado; el resto va al saldo.
+        sin_wis = dict(skip_wms_integration=True)
+        validadas = []
+        for picking in guardados:
+            moves = picking.move_ids.filtered(lambda m: m in a_marcar)
+            if not moves:
+                continue
+            if picking.state in ('waiting', 'confirmed'):
+                picking.with_context(**sin_wis).action_assign()
+            for move in picking.move_ids.filtered(lambda m: m.state not in ('done', 'cancel')):
+                if move in a_marcar:
+                    move.with_context(**sin_wis).write({'quantity': a_marcar[move], 'picked': True})
+                else:
+                    move.with_context(**sin_wis).write({'picked': False})
+            picking.with_context(**sin_wis).write({'wms_origen': 'almacenamiento'})
+            picking._wis_complete_document_type()
+            try:
+                res = picking.with_context(**sin_wis).button_validate()
+                if isinstance(res, dict) and res.get('res_model') == 'stock.backorder.confirmation':
+                    (request.env['stock.backorder.confirmation']
+                     .with_context(**res.get('context', {})).sudo().create({}).process())
+            except Exception as e:
+                _logger.exception("[WIS] almacenamiento | error al validar %s: %s", picking.name, e)
+                self._ilog({
+                    'fecha': fields.Datetime.now(), 'nivel': 'error', 'modelo': 'stock.picking',
+                    'texto': f"almacenamiento: error validando {picking.name}",
+                    'picking_id': picking.id, 'resultado': 'error', 'detalle': str(e),
+                    'payload_webhook': json.dumps(data, ensure_ascii=False, indent=2),
+                })
+                raise
+            validadas.append(picking.name)
 
         self._ilog({
-            'fecha': fields.Datetime.now(),
-            'nivel': 'info',
+            'fecha': fields.Datetime.now(), 'nivel': 'warning' if avisos else 'info',
             'modelo': 'stock.picking',
-            'texto': (
-                f"almacenamiento: picking interno {picking_int.name} validado "
-                f"(recepción origen: {picking_imp.name}, ref: {purchase.name or (group.name if group else '—')})."
-            ),
-            'picking_id': picking_int.id,
-            'resultado': 'exito',
-            'detalle': (
-                f"Productos almacenados: {len(cant_por_codigo)} | "
-                f"Avisos: {' | '.join(avisos) if avisos else 'ninguno'}"
-            ),
+            'texto': (f"almacenamiento: {', '.join(validadas)} guardado en Existencias "
+                      f"(recepción {', '.join(recibidas.mapped('name'))}"
+                      + (f", agenda {agenda}" if agenda else '') + ")."),
+            'picking_id': guardados[:1].id, 'resultado': 'exito',
+            'detalle': (f"Etiqueta: {data.get('etiqueta') or '—'} | Unidades: "
+                        f"{sum(a_marcar.values()):g} de {sum(recibido.values()):g} | "
+                        f"Avisos: {' | '.join(avisos) if avisos else 'ninguno'}"),
             'payload_webhook': json.dumps(data, ensure_ascii=False, indent=2),
         })
 

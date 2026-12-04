@@ -19,3 +19,5 @@ from . import test_config_cache
 from . import test_cola_bajo_carga
 from . import test_reenvio_camion
 from . import test_reproceso_no_redespacha
+from . import test_anulacion_lineas_cero
+from . import test_almacenamiento_parcial
