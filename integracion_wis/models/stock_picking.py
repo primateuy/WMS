@@ -467,8 +467,48 @@ class StockPicking(models.Model):
         operación sin código y romper trazabilidad/conciliación. Replica el ruteo de `enviarWS`:
         devolución -> W-D-, incoming -> W-R-, resto (pedidos) -> W-P-."""
         self.ensure_one()
-        if self.codigo_unico:
-            return self.codigo_unico
+        return self.codigo_unico or self._wis_codigo_determinista(tipo)
+
+    def _wis_reenvio_manual_permitido(self):
+        """Si «Integrar con WMS» puede volver a mandar este picking aunque ya tenga código.
+
+        Cuando WIS rechaza un envío, Odoo igual persiste el código propio (W-P-<id>) para no
+        dejar la operación sin trazabilidad, y desde ahí todo disparo lo saltea por tener
+        código. Así quedaron 75 preparaciones WEB en producción (16-12-2026, ticket #3773):
+        sin enviar, con código, y sin forma de reintentarlas desde la pantalla.
+
+        Se permite el reenvío manual sólo si es seguro que WIS no tiene el pedido:
+
+        * sigue sin enviar;
+        * el código es el propio de este picking, no uno heredado (backorder) ni adquirido
+          de un predecesor: ésos identifican un pedido que WIS sí recibió;
+        * hay envíos registrados y TODOS fallaron. Un solo éxito, o ningún registro, y no
+          se reenvía: no hay evidencia de que WIS no lo tenga;
+        * ninguna llamada HTTP con ese código salió bien ni quedó sin respuesta. Un timeout
+          no prueba que WIS no lo haya recibido; un rechazo de WIS (o un fallo antes de
+          llamar, como el del agente sin código) sí. Este registro se purga a los N días,
+          por eso es un control adicional y no el único.
+        """
+        self.ensure_one()
+        if self.wms_estado != 'sin_enviar' or not self.codigo_unico:
+            return False
+        tipo = self.picking_type_id.tipo_pedido_wis or 'NORM'
+        if self.codigo_unico != self._wis_codigo_determinista(tipo):
+            return False
+        envios = self.env['wms.integracion.log'].sudo().search([
+            ('picking_id', '=', self.id),
+            ('proceso', '=', 'envio'),
+        ])
+        if not envios or any(e.resultado != 'error' for e in envios):
+            return False
+        return not self.env['wis.envio.log'].sudo().search_count([
+            ('codigo_unico', '=', self.codigo_unico),
+            ('resultado', 'in', ('exito', 'error')),
+        ], limit=1)
+
+    def _wis_codigo_determinista(self, tipo):
+        """El código que Odoo le asigna a este picking, ignorando el que ya tenga guardado."""
+        self.ensure_one()
         TIPOS_DEVOLUCION = ('ODM', 'ODT', 'ODW', 'ODFT')
         if tipo in TIPOS_DEVOLUCION:
             return "W-D-%s" % self.id
@@ -664,7 +704,9 @@ class StockPicking(models.Model):
                 continue
             if record.wms_estado != 'sin_enviar':
                 continue
-            if record.codigo_unico:
+            if record.codigo_unico and not (
+                    self.env.context.get('wis_envio_manual')
+                    and record._wis_reenvio_manual_permitido()):
                 _logger.info(
                     "[WIS] %s | picking=%s ya tiene codigo_unico='%s', se omite reenvío a WMS.",
                     hook_name, record.name, record.codigo_unico,
