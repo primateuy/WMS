@@ -35,6 +35,34 @@ class ResPartner(models.Model):
             partner.with_context(skip_wis_sync=False)._sync_fenicio_partner_wis()
         return partner
 
+    def get_partner_shipping_address_orden_venta(self, json_data):
+        """Obtiene o crea la dirección de entrega de la orden y la sincroniza con WIS.
+
+        En un envío a domicilio la preparación WEB sale a nombre de esta dirección
+        (contacto hijo del comprador), no del comprador: es ella la que tiene que
+        existir en WIS como agente CLI. Sincronizar sólo al comprador dejaba la
+        preparación rechazada con «El partner no tiene Identificación WIS Cliente»
+        (producción, 16-12-2026, ticket #3773: 75 preparaciones trabadas).
+
+        Como agente va la dirección y no el comprador porque el pedido a WIS lleva
+        la ubicación de salida y no la dirección: la que WIS conoce es la del agente.
+
+        En un retiro en tienda Fenicio no manda dirección de envío y no se crea
+        ninguna; la preparación sale a nombre de la sucursal, que ya está en WIS.
+
+        Args:
+            json_data (dict): orden recibida desde Fenicio.
+
+        Returns:
+            res.partner: dirección de entrega, o vacío si la orden no trae una.
+        """
+        direccion = super(
+            ResPartner, self.with_context(skip_wis_sync=True)
+        ).get_partner_shipping_address_orden_venta(json_data)
+        if direccion and direccion != self:
+            direccion.with_context(skip_wis_sync=False)._sync_fenicio_partner_wis()
+        return direccion
+
     def _sync_fenicio_partner_wis(self):
         """Marca el contacto con integración WIS y lo envía como agente CLI.
 
