@@ -52,6 +52,10 @@ def log_id_wis(texto):
 
 # Escalones de la pausa general ante WIS sin responder: 1.ª falla seguida, 2.ª, 3.ª o más.
 PAUSA_WIS_MINUTOS = (5, 15, 60)
+# Largos máximos que acepta /Agente/CreateOrUpdate: un valor más largo hace que WIS rechace
+# el alta entera con un 400 (producción, 17-12-2026: «Colonia Del Sacramento» tiene 22).
+WIS_AGENTE_DIRECCION_MAX = 100
+WIS_AGENTE_LOCALIDAD_MAX = 20
 TIMEOUT_API_POR_DEFECTO = 60
 TIMEOUT_OPERACIONES_POR_DEFECTO = 120
 # Corte que se supone cuando el servidor no corta (sin workers, o límites en 0).
@@ -1232,7 +1236,8 @@ class IntegracionWIS(models.Model):
         
         punto_entrega = " - ".join(punto_entrega_parts) if punto_entrega_parts else "Sin dirección especificada"
         
-        punto_entrega = punto_entrega[:120]  
+        # Se recorta sólo lo que viaja a WIS; la ficha del contacto queda como está.
+        punto_entrega = punto_entrega[:WIS_AGENTE_DIRECCION_MAX]
 
         if tipo == 'CLI':
             codigoAgente = vals.codigo_unico_cliente or f"CLI-{numeroRandom}"
@@ -1265,7 +1270,7 @@ class IntegracionWIS(models.Model):
             "ordenDeCarga": 1,
             "pais": country_code, 
             "subdivision": "",
-            "localidad": city_clean
+            "localidad": city_clean[:WIS_AGENTE_LOCALIDAD_MAX]
         }]
 
 
