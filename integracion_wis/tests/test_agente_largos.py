@@ -45,8 +45,21 @@ class TestAgenteLargos(TransactionCase):
         partner, agente = self._agente_enviado({
             'street': 'Calle 18 y 29 edificio Positano portería ' * 2,
             'street2': 'Entre ruta 71 esquina con 73', 'city': 'Punta Del Este', 'zip': '20100'})
-        self.assertEqual(len(agente['direccion']), WIS_AGENTE_DIRECCION_MAX)
+        self.assertLessEqual(len(agente['direccion'].encode()), WIS_AGENTE_DIRECCION_MAX)
+        self.assertGreater(len(agente['direccion']), WIS_AGENTE_DIRECCION_MAX - 5)
         self.assertTrue(agente['direccion'].startswith('Calle: Calle 18 y 29'))
+
+    def test_localidad_con_tilde_se_recorta_por_bytes(self):
+        """WIS cuenta caracteres al validar pero guarda bytes: 20 caracteres con tilde dan 500."""
+        _partner, agente = self._agente_enviado({'city': 'Las Flores - Estación'})
+        self.assertEqual(agente['localidad'], 'LAS FLORES - ESTACI')
+        self.assertLessEqual(len(agente['localidad'].encode()), WIS_AGENTE_LOCALIDAD_MAX)
+
+    def test_tilde_en_el_borde_no_se_parte(self):
+        # 19 letras y una Ñ (2 bytes) en las posiciones 20-21: la Ñ no entra entera y se deja afuera.
+        _partner, agente = self._agente_enviado({'city': 'Villa Constitucionx Ñ'.replace(' Ñ', 'Ñ')})
+        self.assertEqual(agente['localidad'], 'VILLA CONSTITUCIONX')
+        agente['localidad'].encode('utf-8')  # sin bytes sueltos
 
     def test_valores_cortos_no_cambian(self):
         _partner, agente = self._agente_enviado({'street': 'Av. Prueba 987', 'city': 'Montevideo'})

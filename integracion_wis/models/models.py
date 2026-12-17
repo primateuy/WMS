@@ -54,8 +54,15 @@ def log_id_wis(texto):
 PAUSA_WIS_MINUTOS = (5, 15, 60)
 # Largos máximos que acepta /Agente/CreateOrUpdate: un valor más largo hace que WIS rechace
 # el alta entera con un 400 (producción, 17-12-2026: «Colonia Del Sacramento» tiene 22).
+# WIS valida el largo en caracteres pero lo guarda en bytes: «LAS FLORES - ESTACIÓ» tiene 20
+# caracteres y 21 bytes, y el alta termina en un 500 sin explicación. Se recorta por bytes UTF-8.
 WIS_AGENTE_DIRECCION_MAX = 100
 WIS_AGENTE_LOCALIDAD_MAX = 20
+
+
+def _recortar_bytes(texto, maximo):
+    """Recorta a `maximo` bytes UTF-8 sin partir un carácter."""
+    return (texto or '').encode('utf-8')[:maximo].decode('utf-8', 'ignore')
 TIMEOUT_API_POR_DEFECTO = 60
 TIMEOUT_OPERACIONES_POR_DEFECTO = 120
 # Corte que se supone cuando el servidor no corta (sin workers, o límites en 0).
@@ -1237,7 +1244,7 @@ class IntegracionWIS(models.Model):
         punto_entrega = " - ".join(punto_entrega_parts) if punto_entrega_parts else "Sin dirección especificada"
         
         # Se recorta sólo lo que viaja a WIS; la ficha del contacto queda como está.
-        punto_entrega = punto_entrega[:WIS_AGENTE_DIRECCION_MAX]
+        punto_entrega = _recortar_bytes(punto_entrega, WIS_AGENTE_DIRECCION_MAX)
 
         if tipo == 'CLI':
             codigoAgente = vals.codigo_unico_cliente or f"CLI-{numeroRandom}"
@@ -1270,7 +1277,7 @@ class IntegracionWIS(models.Model):
             "ordenDeCarga": 1,
             "pais": country_code, 
             "subdivision": "",
-            "localidad": city_clean[:WIS_AGENTE_LOCALIDAD_MAX]
+            "localidad": _recortar_bytes(city_clean, WIS_AGENTE_LOCALIDAD_MAX)
         }]
 
 
