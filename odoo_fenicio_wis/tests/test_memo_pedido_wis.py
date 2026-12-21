@@ -101,3 +101,35 @@ class TestMemoPedidoWis(TransactionCase):
             pedido = self._payload(picking)['pedidos'][0]
             self.assertNotIn('memo', pedido)
             self.assertNotIn('False', str(pedido))
+
+    def test_saldo_de_entrega_parcial_lleva_el_mismo_texto(self):
+        """El saldo (backorder) hereda la venta por el grupo: mismo texto, otro nroPedido."""
+        orden = self.env['sale.order'].create({'partner_id': self.cliente.id,
+                                               'id_order_fenicio': '94274',
+                                               'numero_orden_fenicio': '94274'})
+        grupo = self.env['procurement.group'].create({'name': orden.name, 'sale_id': orden.id})
+        otro = self.env['product.product'].create({
+            'name': 'Producto 3808 WIS 2', 'type': 'product', 'barcode': 'TEST-3808-WIS-2',
+            'codigo_unico': 'PRD-TEST-3808-WIS-2',
+        })
+        origen = self.tipo.default_location_src_id
+        destino = self.env.ref('stock.stock_location_customers')
+        picking = self.env['stock.picking'].create({
+            'picking_type_id': self.tipo.id, 'partner_id': self.cliente.id,
+            'location_id': origen.id, 'location_dest_id': destino.id,
+            'move_ids': [(0, 0, {
+                'name': p.name, 'product_id': p.id, 'product_uom_qty': 1,
+                'product_uom': p.uom_id.id, 'group_id': grupo.id,
+                'location_id': origen.id, 'location_dest_id': destino.id,
+            }) for p in (self.producto, otro)],
+        })
+        self.assertEqual(picking.sale_id, orden, 'la venta sale del grupo, como en el flujo real')
+        # Lo que hace _create_backorder del core: copia el traslado y le pasa lo pendiente.
+        saldo = picking._create_backorder_picking()
+        picking.move_ids.filtered(lambda m: m.product_id == otro).write({'picking_id': saldo.id})
+        self.assertEqual(saldo.sale_id, orden)
+        pedido, pedido_saldo = (self._payload(p)['pedidos'][0] for p in (picking, saldo))
+        self.assertEqual(pedido_saldo['memo'], f'Pedido WEB #94274 - {orden.name}')
+        self.assertEqual(pedido_saldo['memo'], pedido['memo'])
+        self.assertEqual(pedido_saldo['nroPedido'], f'W-P-{saldo.id}')
+        self.assertNotEqual(pedido_saldo['nroPedido'], pedido['nroPedido'])
