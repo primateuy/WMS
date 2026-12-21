@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'Fenicio - Integración WIS',
-    'version': '17.0.1.2.0',
+    'version': '17.0.1.3.0',
     'author': 'PrimateUY',
     'website': 'https://primate.uy',
     'category': 'Sales',
@@ -17,6 +17,7 @@ logs WIS del contacto.
 
 El e-Remito de un pedido web lo nombra en la adenda con el número de Fenicio y la
 venta de Odoo («Pedido WEB #94274 - SOFEN00035»), para que el depósito lo identifique.
+El mismo texto viaja a WIS en el `memo` de la cabecera del pedido.
     """,
     'depends': ['odoo_fenicio', 'integracion_wis'],
     'data': [],

@@ -1443,6 +1443,12 @@ class IntegracionWIS(models.Model):
             "detalles": detalles,
         }
 
+        # Lo que agregan otros módulos (el pedido web de Fenicio en `memo`, ticket 3808). Nunca
+        # pisa lo que ya va: sin extras, el pedido sale igual que antes.
+        for clave, valor in (vals._wis_extras_pedido() or {}).items():
+            if valor and clave not in pedido:
+                pedido[clave] = valor
+
         if es_fint_con_cajas:
             # Una línea de LPN por cada paquete del picking (wms_nro_caja = nombres separados por
             # coma). Los detalles de los productos empaquetados ya NO van en `pedido["detalles"]`:

@@ -11,7 +11,7 @@
     'author': "Avance Software",
     'website': "https://avancesoftware.us/",
     'category': 'Uncategorized',
-    'version': '0.14.18',
+    'version': '0.14.19',
     'application': True,
     'installable': True,
     'icon': '/integracion_wis/static/description/icon.png',

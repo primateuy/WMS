@@ -7,7 +7,7 @@ sólo traía los paquetes. No golpean la red: se llama al armado de la adenda, n
 from odoo.tests.common import TransactionCase, tagged
 
 
-@tagged('post_install', '-at_install')
+@tagged('post_install', '-at_install', 'fenicio_3808')
 class TestAdendaRemito(TransactionCase):
 
     @classmethod

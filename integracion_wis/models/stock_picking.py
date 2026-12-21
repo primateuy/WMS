@@ -249,6 +249,19 @@ class StockPicking(models.Model):
         company = self.picking_type_id.company_id
         return company.partner_id if company else False
 
+    def _wis_extras_pedido(self):
+        """Datos extra de la cabecera del pedido que se manda a WIS (/Pedido/Create).
+
+        Punto de extensión para otros módulos: `odoo_fenicio_wis` agrega el pedido web en
+        `memo` (ticket 3808). Las claves que devuelve nunca pisan las que ya arma
+        `insertarPedidos`.
+
+        Returns:
+            dict: {campo de WIS: valor}; vacío si no hay nada que agregar.
+        """
+        self.ensure_one()
+        return {}
+
     def needs_crossdocking(self):
         self.ensure_one()
         main_stock_location = self.picking_type_id.warehouse_id.lot_stock_id

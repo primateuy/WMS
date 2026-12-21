@@ -23,3 +23,4 @@ from . import test_anulacion_lineas_cero
 from . import test_almacenamiento_parcial
 from . import test_reenvio_envio_fallido
 from . import test_agente_largos
+from . import test_pedido_extras
