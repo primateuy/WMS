@@ -17,8 +17,9 @@ QUÉ HACE, con el mismo resultado final que el camino anterior:
                        generaría `generarReglasAbastecimiento`, comparado con lo
                        que existe: sólo se crea, modifica o borra lo que cambia.
 
-Cada tanda es una ejecución del cron con su commit y un tope de tiempo: nunca
-hay una transacción larga ni un worker HTTP ocupado.
+Cada tanda tiene su commit y un tope de tiempo; una ejecución del cron encadena
+tandas hasta TIEMPO_MAX_CORRIDA (3840): nunca hay una transacción larga ni un
+worker HTTP ocupado.
 """
 import json
 import logging
@@ -36,6 +37,16 @@ _logger = logging.getLogger(__name__)
 # producción, y una tanda corta además suelta la base enseguida.
 TIEMPO_MAX_TANDA = 20
 REINTENTOS_TANDA = 3
+# Tope de una EJECUCIÓN del cron (3840): cuando consigue un worker de cron, encadena tandas
+# (cada una con su commit y su propio tope) hasta este tiempo. Antes hacía una sola y volvía a
+# pedir turno; con los workers de cron ocupados, el turno llegaba cada ~10 min y un Cluster de
+# 4 min tardaba 7,5 h. No se arranca una tanda nueva pasado este tiempo.
+# 🔴 Los límites de CPU y de tiempo real del worker de cron son por PASADA (toda la lista de
+# crons listos), no por cron; y con prioridad 0 el Cluster va primero. Lo que gaste acá se lo
+# resta a los crons que vienen después en la misma pasada (la cola de facturas de 3655 cuenta
+# con 420 s de tope contra 600 s de límite). Por eso el tope es corto: 40 s, que con la última
+# tanda (hasta 20 s, más reintentos si choca) queda en ~60 s en el caso normal.
+TIEMPO_MAX_CORRIDA = 40
 # Contexto con el que el proceso corre las automatizaciones de Cluster. Fuera
 # de él no corren nunca (ver `base_automation.py`).
 CTX_APLICANDO = 'cluster_proceso_aplicando'
@@ -174,6 +185,8 @@ class ClusterProceso(models.Model):
         return proceso
 
     def _encolar_cron(self):
+        if self.env.context.get('cluster_sin_encolar'):
+            return  # dentro de _cron_procesar: se pide una sola vez, al final
         cron = self.env.ref('automatizacion_reglas_abastecimiento.ir_cron_cluster_proceso',
                             raise_if_not_found=False)
         if cron:
@@ -204,30 +217,49 @@ class ClusterProceso(models.Model):
         return True
 
     # ------------------------------------------------------------------
-    # Cron: una tanda por ejecución
+    # Cron: varias tandas por ejecución, hasta TIEMPO_MAX_CORRIDA (3840)
     # ------------------------------------------------------------------
     @api.model
     def _cron_procesar(self):
-        """Avanza de a UN proceso y UNA tanda por ejecución.
+        """Encadena tandas, de a un proceso por vez y en orden, hasta TIEMPO_MAX_CORRIDA.
+
+        Cada tanda es su propia transacción (commit en `_una_tanda`). Si al cortar queda
+        trabajo, el cron se vuelve a pedir UNA vez, al final.
 
         🔴 Un proceso detenido no se retoma solo: reintentar lo que falla siempre
         igual es un bucle que carga la base sin avanzar.
         """
-        proceso = self.sudo().search([('estado', '=', 'en_proceso')], order='id asc', limit=1)
-        if proceso:
-            proceso._una_tanda()
+        t0 = time.time()
+        Proceso = self.sudo().with_context(cluster_sin_encolar=True)
+        while True:
+            # Cada tanda lee de la base, no de la caché de la anterior: antes cada tanda era
+            # una ejecución con un env nuevo (y así no crece la memoria del worker).
+            self.env.invalidate_all()
+            proceso = Proceso.search([('estado', '=', 'en_proceso')], order='id asc', limit=1)
+            if not proceso:
+                return True
+            quedan = proceso._una_tanda()
+            if not quedan:
+                proceso.invalidate_recordset(['estado'])
+                if proceso.estado == 'en_proceso':
+                    break  # dice que terminó pero sigue en proceso: no girar en vacío
+            if time.time() - t0 >= TIEMPO_MAX_CORRIDA:
+                break
+        if self.sudo().search_count([('estado', '=', 'en_proceso')]):
+            self._encolar_cron()
         return True
 
     def _una_tanda(self):
+        """Una tanda con su commit. Devuelve True si a ESTE proceso le queda trabajo."""
         self.ensure_one()
         self.invalidate_recordset(['estado', 'cancel_requested'])
         if self.estado != 'en_proceso':
-            return
+            return False
         if self.cancel_requested:
             self.write({'estado': 'cancelado', 'etapa': False, 'cancel_requested': False})
             self._log(_("Cancelado."))
             self.env.cr.commit()
-            return
+            return False
         quedan = False
         for intento in range(1, REINTENTOS_TANDA + 1):
             try:
@@ -247,13 +279,14 @@ class ClusterProceso(models.Model):
                 self._log(_("Detenido: %s") % motivo[:500])
                 self.env.cr.commit()
                 _logger.exception("[Cluster %s] tanda fallida", self.id)
-                return
+                return False
         if quedan:
             self._encolar_cron()
         else:
             # Puede haber otro proceso en cola detrás de éste.
             if self.search_count([('estado', '=', 'en_proceso')]):
                 self._encolar_cron()
+        return quedan
 
     def _avanzar(self):
         """Una tanda de la fase en curso. Devuelve True si queda trabajo."""

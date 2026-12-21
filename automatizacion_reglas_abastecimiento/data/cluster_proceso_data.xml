@@ -22,6 +22,9 @@
       <field name="interval_number">5</field>
       <field name="interval_type">minutes</field>
       <field name="numbercall">-1</field>
+      <!-- 3840: prioridad 0 para encabezar la lista de crons listos de cada worker. Es
+           noupdate: en las bases instaladas la pone la migración 0.6. -->
+      <field name="priority">0</field>
       <field name="doall" eval="False"/>
       <field name="active" eval="True"/>
     </record>
