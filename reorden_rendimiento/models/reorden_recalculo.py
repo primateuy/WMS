@@ -116,12 +116,18 @@ class ReordenRecalculoPendiente(models.Model):
 
         Devuelve (con `as`) True si difirió. Con `encolar=False` el que llama decide cuándo
         encolar (p. ej. el armado del crossdock, que lo hace al terminar el armado).
+
+        Con el contexto `reorden_diferir_siempre` difiere aunque sean menos reglas que el
+        umbral. Es para operaciones que no pueden esperar un recálculo en el momento aunque
+        sea chico, como el cobro de una venta de franquicia en el PDV: si en ese momento
+        otro proceso tiene esas reglas bloqueadas, la venta se queda esperando.
         """
         if self.env.context.get('reorden_no_diferir') or not self._activo():
             yield False
             return
         puntos = self._puntos(productos, plantillas)
-        if len(puntos) < self._umbral():
+        siempre = self.env.context.get('reorden_diferir_siempre')
+        if (siempre and not puntos) or (not siempre and len(puntos) < self._umbral()):
             yield False
             return
         with self.env.protecting(self._campos(), puntos):

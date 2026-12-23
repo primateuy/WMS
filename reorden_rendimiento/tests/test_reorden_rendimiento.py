@@ -108,6 +108,28 @@ class TestReordenRendimiento(TransactionCase):
         self.assertFalse(self.env['reorden.recalculo.pendiente'].search(
             [('product_id', '=', self.variantes[1].id), ('estado', '=', 'pendiente')]))
 
+    def test_diferir_siempre_ignora_el_umbral(self):
+        """El cobro de una venta de franquicia difiere aunque sean pocas reglas (ticket 3836)."""
+        self.env['ir.config_parameter'].sudo().set_param('reorden_rendimiento.umbral', '100000')
+        self.env['purchase.order'].with_context(reorden_diferir_siempre=True).create({
+            'partner_id': self.proveedor.id,
+            'order_line': [(0, 0, {'product_id': self.variantes[2].id, 'product_qty': 5,
+                                   'price_unit': 1})]})
+        self.env.flush_all()
+        self.assertTrue(self.env['reorden.recalculo.pendiente'].search(
+            [('product_id', '=', self.variantes[2].id), ('estado', '=', 'pendiente')]),
+            "con el contexto se encola aunque esté por debajo del umbral")
+
+    def test_diferir_siempre_sin_reglas_no_encola(self):
+        sin_reglas = self.env['product.product'].create({'name': 'Sin reglas reorden test',
+                                                         'type': 'product'})
+        Recalculo = self.env['reorden.recalculo.pendiente'].with_context(
+            reorden_diferir_siempre=True)
+        with Recalculo.diferir(productos=sin_reglas) as diferido:
+            pass
+        self.assertFalse(diferido)
+        self.assertFalse(Recalculo.search([('product_id', '=', sin_reglas.id)]))
+
     def test_confirmar_con_proveedor_nuevo_encola_la_plantilla(self):
         compra = self.env['purchase.order'].create({
             'partner_id': self.proveedor.id,

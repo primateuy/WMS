@@ -15,7 +15,7 @@ que se cortan por tiempo.
     """,
     'author': "Primate",
     'category': 'Inventory',
-    'version': '17.0.1.0.0',
+    'version': '17.0.1.2.0',
     'depends': ['purchase_stock'],
     'data': [
         'security/ir.model.access.csv',
