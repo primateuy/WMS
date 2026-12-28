@@ -1,6 +1,6 @@
 -- Tarea 3911, etapa 1: conteos esperados de UNA tienda, para limpiar_salidas_tienda.py.
--- Sólo lee. Es la misma consulta SQL_LINEAS del script, sumada por motivo; la prueba «casos»
--- comprueba que den lo mismo.
+-- Sólo lee. Son las mismas reglas que SQL_LINEAS del script, sumadas por motivo. Si cambia una hay
+-- que cambiar la otra: la prueba «casos» compara las dos motivo por motivo.
 -- Antes de correrla, cambiar el 0 de «l.id = 0» por el id de la Salida de la tienda.
 -- ESPERADO_LINEAS y ESPERADO_U: suma de «lineas» y de «u_bajan» de las filas con se_limpia = true.
 WITH salida AS MATERIALIZED (
@@ -8,13 +8,11 @@ WITH salida AS MATERIALIZED (
     FROM stock_location l
    WHERE l.id = 0 AND l.usage = 'internal' AND l.complete_name LIKE 'POLO/Salida%'
 ), lin AS MATERIALIZED (
-  SELECT m.id, m.picking_id, p.name AS operacion, p.picking_type_id AS tipo_id,
-         p.state AS estado_op, m.product_id, pp.default_code AS codigo, m.product_uom AS uom_id, m.state AS estado,
+  SELECT m.id, p.state AS estado_op, m.product_id,
          m.product_uom_qty::float8 AS pedida, m.product_qty::float8 AS pedida_b,
          COALESCE(m.quantity, 0)::float8 AS reservada,
-         m.procure_method, COALESCE(m.propagate_cancel, false) AS propagate_cancel,
-         m.location_id, m.location_dest_id, m.group_id, m.rule_id, m.create_date,
          (p.sale_id IS NOT NULL OR m.sale_line_id IS NOT NULL) AS con_venta,
+         (GREATEST(m.create_date, p.create_date) >= '2026-12-24 20:07:00') AS nueva,
          COALESCE(p.wis_envio_retenido, false) AS retenida,
          (um.factor / up.factor)::float8 AS factor, um.rounding::float8 AS redondeo
     FROM salida s
@@ -45,6 +43,8 @@ WITH salida AS MATERIALIZED (
    GROUP BY lin.id
 ), des AS MATERIALIZED (
   SELECT lin.id, count(*) AS destinos, min(r.move_dest_id) AS recepcion_id,
+         count(*) FILTER (WHERE re.state = 'done') AS recibidas,
+         count(*) FILTER (WHERE re.state = 'cancel') AS anuladas,
          bool_or(rl.usage <> 'transit' OR re.product_id <> lin.product_id
                  OR re.picking_id IS NULL OR rp.sale_id IS NOT NULL OR re.sale_line_id IS NOT NULL
                  OR EXISTS (SELECT 1 FROM stock_move_move_rel r3
@@ -67,8 +67,7 @@ WITH salida AS MATERIALIZED (
    WHERE q.product_id IN (SELECT lin.product_id FROM lin)
    GROUP BY q.product_id
 ), dec AS MATERIALIZED (
-  SELECT lin.*, COALESCE(ori.abierta_b, 0) AS abierta_b, des.recepcion_id,
-         COALESCE(stk.libre, 0) AS libre_b, COALESCE(stk.neto, 0) AS neto_b,
+  SELECT lin.pedida, lin.pedida_b, lin.factor,
          LEAST(lin.pedida, CEIL((COALESCE(ori.abierta_b, 0) * lin.factor / lin.redondeo
                                  - 0.0001)::numeric)::float8 * lin.redondeo) AS cubierta,
          CASE
@@ -81,8 +80,13 @@ WITH salida AS MATERIALIZED (
            WHEN COALESCE(ori.compartidos, 0) > 0 THEN 'origen compartido'
            WHEN COALESCE(ori.nuevos, 0) > 0 THEN 'pedido nuevo'
            WHEN lin.pedida_b - COALESCE(ori.abierta_b, 0) < 0.0001 THEN 'coincide con su origen'
+           WHEN lin.nueva THEN 'REVISAR salida nueva: ' || gru.grupo
            WHEN COALESCE(stk.libre, 0) > 0.0001 THEN 'REVISAR stock libre en la Salida: ' || gru.grupo
-           WHEN COALESCE(des.destinos, 0) <> 1 THEN 'REVISAR sin una sola recepción: ' || gru.grupo
+           WHEN des.recibidas > 0 THEN 'REVISAR recepción ya hecha: ' || gru.grupo
+           WHEN des.anuladas = des.destinos AND COALESCE(ori.vivos, 0) > 0
+                THEN 'REVISAR recepciones canceladas: ' || gru.grupo
+           WHEN COALESCE(des.destinos, 0) <> 1 AND COALESCE(des.anuladas, 0) <> COALESCE(des.destinos, -1)
+                THEN 'REVISAR sin una sola recepción: ' || gru.grupo
            WHEN des.rara THEN 'REVISAR recepción fuera de lo esperado: ' || gru.grupo
            ELSE gru.grupo
          END AS motivo
@@ -95,7 +99,7 @@ WITH salida AS MATERIALIZED (
                      WHEN ori.abierta_b < 0.0001 THEN 'preparo en 0'
                      ELSE 'recorte' END AS grupo) gru
 ), fin AS MATERIALIZED (
-  SELECT dec.*,
+  SELECT dec.pedida_b, dec.factor, dec.motivo,
          CASE WHEN dec.motivo IN ('sin origen vivo', 'preparo en 0') THEN 0
               WHEN dec.motivo = 'recorte' THEN dec.cubierta
               ELSE dec.pedida END AS queda

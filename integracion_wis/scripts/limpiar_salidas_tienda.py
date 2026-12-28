@@ -16,7 +16,7 @@ Se corre con `odoo-bin shell`, de a una tienda. Los parámetros van por variable
     LIMITE_U        tope de unidades: si la tienda lo pasa, no se guarda nada
     ESPERADO_LINEAS líneas a tocar según la consulta de conteo de esa noche
     ESPERADO_U      unidades a bajar según la misma consulta
-    MARGEN_PCT      cuánto puede apartarse lo encontrado de lo esperado, en %
+    MARGEN_PCT      cuánto puede apartarse lo encontrado de lo esperado, en %; como mucho 10
     HORA_CORTE      opcional, HH:MM de Uruguay; como mucho 05:00, que es el valor por defecto
 
 Modos:
@@ -29,24 +29,60 @@ Modos:
 
 Deja en CARPETA: `_plan.csv` con todas las líneas y lo decidido, antes de escribir; `_revisar.csv`
 con las que tiene que mirar una persona, y en prueba y commit `_resultado.csv`, que dice qué se
-guardó, qué se deshizo y a qué no se llegó. Con ése se vuelve atrás.
+guardó, qué se deshizo y a qué no se llegó. Con ése vuelve atrás `volver_salidas_tienda.py`.
+
+En commit, cada tanda se anota como «por guardar» y se fuerza a disco ANTES de guardarla; si no se
+puede anotar, no se guarda. Después se confirma como «guardado». Ante un corte no se supone nada:
+se le pregunta a PostgreSQL si esa transacción quedó confirmada. Código de salida: 0 terminó, 2 frenó
+o se cortó, 3 quedó una tanda sin confirmar en el CSV (cuál es sale por pantalla).
 
 Si en la Salida de la tienda hay stock libre de ese producto, la línea que se cancelaría o se
 bajaría no se toca y queda con «REVISAR» (decisión de Daryl, 28-12-2026). Cuentan sólo los
 positivos: un negativo en otro registro no tapa mercadería que sí está. No es una opción, para que
 commit no corra por error con otra regla.
 
+Una salida creada desde el 24/12 17:07 de Uruguay (la línea o su operación) tampoco se toca, aunque
+no tenga preparo o lo tenga cancelado: también queda con «REVISAR».
+
+Cuando se cancela una recepción desde Odoo se borra su vínculo con la salida. El script ve esa
+salida sin recepción, no la toca y la manda a revisar.
+
+Lo que puede cambiar mientras corre:
+
+* Cada tanda bloquea y relee sus líneas. Lo que cambió, o lo tiene bloqueado otra sesión, se saltea.
+* Antes de cada tanda mira si WIS mandó un aviso desde que se armó el plan. Si es de esta tienda, o
+  no se sabe de cuál, para: lo guardado queda y se retoma con conteos nuevos.
+* No empieza, ni en prueba ni en commit, si hay una reposición en segundo plano («Ordenar») en cola o
+  procesando, o si una de sus tandas está trabajando (una recién cancelada termina la suya). Lo mira
+  de nuevo antes de cada tanda. Si está estancada también frena: decide una persona. El candado de la
+  reposición sólo se mira: si el script lo tomara, lo que alguien ordene quedaría en cola sin arrancar.
+* **Hay formas de ordenar que no dejan proceso y no se ven:** «Ordenar» hasta 200 reglas, «Repartir y
+  ordenar», «Reabastecer» en la ficha del producto, el planificador, el crossdock de compras (cron 75)
+  y Setu a mano. Por eso no se frena. Lo nuevo no se limpia: lo cubren la regla de las salidas nuevas y
+  la relectura de cada tanda. Al final se cuentan los movimientos que aparecieron en la Salida.
+* Justo antes de guardar vuelve a leer, desde otra conexión, el stock libre de la Salida. Si apareció,
+  deshace la tanda y la decide de nuevo. **Queda una ventana:** los milisegundos entre esa lectura y
+  el guardado, y el stock que otra sesión está validando y todavía no confirmó, que no se ve.
+
 El filtro está entero en `SQL_LINEAS`; los tres modos deciden con esa consulta antes de escribir.
-`limpiar_salidas_tienda_conteo.sql` es la misma consulta, sumada, para sacar los esperados.
+`limpiar_salidas_tienda_conteo.sql` tiene las mismas reglas, sumadas, para sacar los esperados.
 
 Nunca valida operaciones, no llama a WIS y no toca preparos.
 """
+import contextlib
 import csv
+import hashlib
+import io
+import json
 import math
 import os
 import re
+import shutil
+import signal
 import sys
+import tempfile
 import time
+import uuid
 from collections import defaultdict
 from datetime import datetime
 
@@ -58,13 +94,18 @@ from odoo.tools import mute_logger
 EPS = 0.0001
 TANDA = 200                         # líneas de salida por transacción
 CANDADO = 3874001                   # el de forum_recepcion_tienda (cron 86): CANDADO_AUTOCONFIRMAR
+CANDADO_REPOSICION = 74201013       # LOCK_KEY de forum_reorder_origin: se mira, nunca se toma
 ZONA = 'America/Montevideo'
 HORA_DESDE = '22:30'
 HORA_TOPE = '05:00'
+MARGEN_MAXIMO = 10                  # %
+TRABADA = 5                         # minutos sin avance: ESTANCADO_MIN de forum_reorder_origin
+ESPACIO_MINIMO = 100 * 1024 * 1024  # bytes libres en CARPETA; una tienda grande ocupa unos 10 MB
 TIPOS = {2: 'OUT', 313: 'OUTCROSS'}  # id: código de secuencia que se espera
 MODOS = ('informe', 'prueba', 'commit')
 CHOQUES = (psycopg2.errors.SerializationFailure, psycopg2.errors.LockNotAvailable,
            psycopg2.errors.DeadlockDetected)
+SIN_CONEXION = (psycopg2.OperationalError, psycopg2.InterfaceError)
 
 # Cada línea abierta de la Salida de una tienda, con su motivo y lo que debe quedar pidiendo.
 # Es SQL a propósito: son unas 95.000 líneas con sus vínculos (stock_move_move_rel), y la misma
@@ -84,6 +125,7 @@ WITH salida AS MATERIALIZED (
          m.procure_method, COALESCE(m.propagate_cancel, false) AS propagate_cancel,
          m.location_id, m.location_dest_id, m.group_id, m.rule_id, m.create_date,
          (p.sale_id IS NOT NULL OR m.sale_line_id IS NOT NULL) AS con_venta,
+         (GREATEST(m.create_date, p.create_date) >= '2026-12-24 20:07:00') AS nueva,
          COALESCE(p.wis_envio_retenido, false) AS retenida,
          (um.factor / up.factor)::float8 AS factor, um.rounding::float8 AS redondeo
     FROM salida s
@@ -114,6 +156,8 @@ WITH salida AS MATERIALIZED (
    GROUP BY lin.id
 ), des AS MATERIALIZED (
   SELECT lin.id, count(*) AS destinos, min(r.move_dest_id) AS recepcion_id,
+         count(*) FILTER (WHERE re.state = 'done') AS recibidas,
+         count(*) FILTER (WHERE re.state = 'cancel') AS anuladas,
          bool_or(rl.usage <> 'transit' OR re.product_id <> lin.product_id
                  OR re.picking_id IS NULL OR rp.sale_id IS NOT NULL OR re.sale_line_id IS NOT NULL
                  OR EXISTS (SELECT 1 FROM stock_move_move_rel r3
@@ -136,7 +180,10 @@ WITH salida AS MATERIALIZED (
    WHERE q.product_id IN (SELECT lin.product_id FROM lin)
    GROUP BY q.product_id
 ), dec AS MATERIALIZED (
-  SELECT lin.*, COALESCE(ori.abierta_b, 0) AS abierta_b, des.recepcion_id,
+  SELECT lin.id, lin.picking_id, lin.operacion, lin.tipo_id, lin.estado_op, lin.product_id, lin.codigo,
+         lin.uom_id, lin.estado, lin.pedida, lin.pedida_b, lin.reservada, lin.procure_method,
+         lin.propagate_cancel, lin.location_id, lin.location_dest_id, lin.group_id, lin.rule_id,
+         lin.factor, des.recepcion_id,
          COALESCE(stk.libre, 0) AS libre_b, COALESCE(stk.neto, 0) AS neto_b,
          LEAST(lin.pedida, CEIL((COALESCE(ori.abierta_b, 0) * lin.factor / lin.redondeo
                                  - 0.0001)::numeric)::float8 * lin.redondeo) AS cubierta,
@@ -150,8 +197,13 @@ WITH salida AS MATERIALIZED (
            WHEN COALESCE(ori.compartidos, 0) > 0 THEN 'origen compartido'
            WHEN COALESCE(ori.nuevos, 0) > 0 THEN 'pedido nuevo'
            WHEN lin.pedida_b - COALESCE(ori.abierta_b, 0) < 0.0001 THEN 'coincide con su origen'
+           WHEN lin.nueva THEN 'REVISAR salida nueva: ' || gru.grupo
            WHEN COALESCE(stk.libre, 0) > 0.0001 THEN 'REVISAR stock libre en la Salida: ' || gru.grupo
-           WHEN COALESCE(des.destinos, 0) <> 1 THEN 'REVISAR sin una sola recepción: ' || gru.grupo
+           WHEN des.recibidas > 0 THEN 'REVISAR recepción ya hecha: ' || gru.grupo
+           WHEN des.anuladas = des.destinos AND COALESCE(ori.vivos, 0) > 0
+                THEN 'REVISAR recepciones canceladas: ' || gru.grupo
+           WHEN COALESCE(des.destinos, 0) <> 1 AND COALESCE(des.anuladas, 0) <> COALESCE(des.destinos, -1)
+                THEN 'REVISAR sin una sola recepción: ' || gru.grupo
            WHEN des.rara THEN 'REVISAR recepción fuera de lo esperado: ' || gru.grupo
            ELSE gru.grupo
          END AS motivo
@@ -164,31 +216,132 @@ WITH salida AS MATERIALIZED (
                      WHEN ori.abierta_b < 0.0001 THEN 'preparo en 0'
                      ELSE 'recorte' END AS grupo) gru
 ), fin AS MATERIALIZED (
-  SELECT dec.*,
+  SELECT dec.id, dec.picking_id, dec.operacion, dec.tipo_id, dec.estado_op, dec.product_id, dec.codigo,
+         dec.uom_id, dec.estado, dec.pedida, dec.pedida_b, dec.reservada, dec.procure_method,
+         dec.propagate_cancel, dec.location_id, dec.location_dest_id, dec.group_id, dec.rule_id,
+         dec.factor, dec.recepcion_id, dec.libre_b, dec.neto_b, dec.motivo,
          CASE WHEN dec.motivo IN ('sin origen vivo', 'preparo en 0') THEN 0
               WHEN dec.motivo = 'recorte' THEN dec.cubierta
               ELSE dec.pedida END AS queda
     FROM dec
 )
 """
+# Las mismas claves con las que el webhook encuentra los códigos de un aviso.
+CODIGO_EN_AVISO = re.compile(
+    r'"(?:pedido|nroPedido|codigoUnico|referencia|numeroReferencia|serializado)"\s*:\s*"([^"]+)"', re.IGNORECASE)
 SQL_LINEAS_DETALLE = SQL_LINEAS + """
-SELECT fin.*, fin.pedida_b - fin.queda / fin.factor AS baja_b FROM fin ORDER BY fin.id
+SELECT fin.id, fin.picking_id, fin.operacion, fin.tipo_id, fin.estado_op, fin.product_id, fin.codigo,
+       fin.uom_id, fin.estado, fin.pedida, fin.pedida_b, fin.reservada, fin.procure_method,
+       fin.propagate_cancel, fin.location_id, fin.location_dest_id, fin.group_id, fin.rule_id,
+       fin.factor, fin.recepcion_id, fin.libre_b, fin.neto_b, fin.motivo, fin.queda,
+       fin.pedida_b - fin.queda / fin.factor AS baja_b FROM fin ORDER BY fin.id
 """
 
 COLUMNAS = [
-    'momento', 'resultado', 'tanda', 'paso', 'accion', 'motivo', 'move_id', 'picking_id',
-    'operacion', 'tipo_id', 'estado_operacion_antes', 'producto_id', 'producto_codigo', 'uom_id', 'cantidad_antes',
+    'corrida', 'momento', 'resultado', 'tanda', 'transaccion', 'cadena', 'paso', 'accion', 'motivo',
+    'move_id', 'move_id_nuevo', 'picking_id', 'picking_id_nuevo', 'operacion', 'tipo_id',
+    'estado_operacion_antes', 'estado_operacion_despues', 'producto_id', 'producto_codigo', 'uom_id', 'cantidad_antes',
     'cantidad_despues', 'reservada_antes', 'unidades_que_bajan', 'estado_antes', 'estado_despues',
     'ubicacion_origen_id', 'ubicacion_destino_id', 'grupo_id', 'regla_id', 'metodo_antes',
-    'propagate_cancel_antes', 'tienda', 'stock_libre_salida', 'stock_neto_salida', 'origenes', 'destinos', 'detalle',
+    'metodo_despues', 'propagate_cancel_antes', 'propagate_cancel_despues', 'tienda', 'stock_libre_salida', 'stock_neto_salida', 'origenes', 'origenes_despues', 'destinos',
+    'destinos_despues', 'detalle',
 ]
 
 
 class Freno(Exception):
     """Una condición de seguridad no se cumple: no se sigue."""
+    codigo = 2
+
+
+class SinConfirmar(Freno):
+    """Quedó algo guardado en la base que no se pudo confirmar en el CSV."""
+    codigo = 3
+
+
+class StockNuevo(Exception):
+    """Apareció stock libre en la Salida mientras se escribía la tanda: hay que decidirla de nuevo."""
+
+
+class Cortado(BaseException):
+    """Llegó una señal para terminar (se cerró la sesión, kill)."""
+
+
+def decir(*partes):
+    """Muestra por pantalla. Si la terminal ya no está, sigue: lo que vale es el CSV."""
+    with contextlib.suppress(OSError, ValueError):
+        print(*partes, flush=True)
+
+
+class Registro:
+    """CSV al que sólo se le agrega. Cada bloque entra entero o no entra, y queda en disco.
+
+    La última columna encadena cada fila con la anterior: si después se cambia, se saca o se
+    reordena una fila, `leer` lo nota.
+    """
+
+    def __init__(self, ruta):
+        self.ruta, self.huella, self.largo = ruta, '', 0
+        self.descriptor = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+        self._bloque([COLUMNAS + ['huella']], '')
+
+    @staticmethod
+    def encadenar(huella, valores):
+        return hashlib.sha256((huella + json.dumps(valores, ensure_ascii=False)).encode()).hexdigest()[:16]
+
+    def agregar(self, filas):
+        huella, valores = self.huella, []
+        for fila in filas:
+            texto = ['' if fila.get(c) is None else str(fila.get(c, '')) for c in COLUMNAS]
+            huella = self.encadenar(huella, texto)
+            valores.append(texto + [huella])
+        self._bloque(valores, huella)
+
+    def _bloque(self, valores, huella):
+        memoria = io.StringIO()
+        csv.writer(memoria).writerows(valores)
+        datos = memoria.getvalue().encode('utf-8')
+        try:
+            pendiente = datos
+            while pendiente:
+                pendiente = pendiente[self.escribir_en_disco(pendiente):]
+            os.fsync(self.descriptor)
+            self.huella, self.largo = huella, self.largo + len(datos)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.ftruncate(self.descriptor, self.largo)
+            raise
+
+    def escribir_en_disco(self, datos):
+        return os.write(self.descriptor, datos)
+
+    def cerrar(self):
+        os.close(self.descriptor)
+
+    @classmethod
+    def leer(cls, ruta):
+        """Las filas, después de comprobar que nadie las cambió. Frena si no cierran.
+
+        Sólo perdona la última, si está a medio escribir: es lo que deja un proceso muerto de golpe.
+        """
+        with open(ruta, encoding='utf-8', errors='replace', newline='') as archivo:
+            texto = archivo.read()
+        entero = texto.endswith('\r\n')            # si no, la última fila quedó a medio escribir
+        filas = list(csv.reader(io.StringIO(texto, newline='')))
+        if not filas or filas[0] != COLUMNAS + ['huella']:
+            raise Freno(f'{ruta} no es un CSV de este script')
+        huella, buenas = '', []
+        for numero, fila in enumerate(filas[1:], 2):
+            huella = cls.encadenar(huella, fila[:-1])
+            if len(fila) != len(COLUMNAS) + 1 or fila[-1] != huella:
+                if numero == len(filas) and not entero:
+                    break
+                raise Freno(f'el CSV fue cambiado: no cierra la fila {numero}')
+            buenas.append(dict(zip(COLUMNAS, fila)))
+        return buenas
 
 
 class Limpieza:
+    PREFIJO = ''                        # la vuelta atrás usa otro, para no confundir los archivos
 
     def __init__(self, env, parametros):
         contexto = dict(env.context, skip_wms_integration=True, skip_sms=True,
@@ -199,6 +352,11 @@ class Limpieza:
         self.resumen = defaultdict(lambda: [0, 0.0])
         self.guardadas = [0, 0.0]
         self.archivos = []
+        self.corrida = uuid.uuid4().hex[:12]
+        self.en_curso = None            # la tanda anotada «por guardar», hasta que se confirma
+        self.sin_confirmar = False
+        self.avisos_ajenos = set()
+        self.propios = set()            # lo que crea la vuelta atrás
 
     # ------------------------------------------------ puntos que las pruebas reemplazan
 
@@ -236,21 +394,34 @@ class Limpieza:
         if self.modo not in MODOS:
             raise Freno(f'modo desconocido: {self.modo!r}. Los modos son: {", ".join(MODOS)}')
         crudo = (self.parametros.get('SUCURSAL') or '').strip()
-        if crudo and not crudo.isdigit():
+        if crudo and not re.fullmatch('[0-9]{1,9}', crudo):
             raise Freno(f'SUCURSAL tiene que ser un solo id: {crudo!r}')
         self.sucursal = int(crudo or 0)
         if self.modo != 'informe' and not self.sucursal:
             raise Freno(f'{self.modo} exige una SUCURSAL')
         self.carpeta = self.parametros.get('CARPETA') or '/tmp'
+        self.controlar_carpeta()
         if self.modo != 'commit':
             return
         self.limite = self._numero('LIMITE_U')
         self.esperado_lineas = self._numero('ESPERADO_LINEAS')
         self.esperado_u = self._numero('ESPERADO_U')
         self.margen = self._numero('MARGEN_PCT')
+        if self.margen > MARGEN_MAXIMO:
+            raise Freno(f'MARGEN_PCT puede ser como mucho {MARGEN_MAXIMO}: {self.margen:g}')
         self.hora_corte = self.parametros.get('HORA_CORTE') or HORA_TOPE
         if not 0 < self._minutos(self.hora_corte) <= self._minutos(HORA_TOPE):
             raise Freno(f'HORA_CORTE tiene que estar entre {HORA_DESDE} y {HORA_TOPE}')
+
+    def controlar_carpeta(self):
+        try:
+            with tempfile.TemporaryFile(dir=self.carpeta) as prueba:
+                prueba.write(b'3911')
+            libre = shutil.disk_usage(self.carpeta).free
+        except OSError as error:
+            raise Freno(f'no se puede escribir en CARPETA {self.carpeta!r}: {error.strerror or error}')
+        if libre < ESPACIO_MINIMO:
+            raise Freno(f'queda poco lugar en CARPETA {self.carpeta!r}: {libre // 1024 ** 2} MB libres')
 
     def en_horario(self):
         return self._minutos(self.ahora().strftime('%H:%M')) < self._minutos(self.hora_corte)
@@ -292,11 +463,14 @@ class Limpieza:
             raise Freno(f'el candado {CANDADO} está tomado: corre el cron 86 u otra limpieza')
 
     def soltar_candado(self):
-        self._nueva_transaccion()       # con la transacción abortada no se puede ni soltar
-        self.cr.execute('SELECT pg_advisory_unlock(%s)', [CANDADO])
-        if not self.cr.fetchone()[0]:
-            print('>> OJO: el candado ya no era de esta sesión')
-        self.cr.rollback()
+        try:
+            self._nueva_transaccion()   # con la transacción abortada no se puede ni soltar
+            self.cr.execute('SELECT pg_advisory_unlock(%s)', [CANDADO])
+            if not self.cr.fetchone()[0]:
+                decir('>> OJO: el candado ya no era de esta sesión')
+            self.cr.rollback()
+        except SIN_CONEXION:
+            decir('>> se perdió la conexión: PostgreSQL ya soltó el candado')
 
     # ------------------------------------------------ controles
 
@@ -326,36 +500,65 @@ class Limpieza:
         return self._consultar("""SELECT count(*) AS n FROM stock_warehouse_orderpoint
                                    WHERE trigger = 'auto' AND active""")[0]['n']
 
-    def candado_ocupado(self):
+    def reposicion_en_marcha(self):
+        """Procesos de reposición sin terminar, uno por uno, y si hay una tanda trabajando; o ''."""
+        if not self._consultar("SELECT to_regclass('public.forum_reposicion_proceso') AS tabla")[0]['tabla']:
+            return ''
+        procesos = self._consultar("""
+            SELECT name, state, procesadas, total, create_date,
+                   extract(epoch FROM (now() AT TIME ZONE 'UTC') - COALESCE(heartbeat, create_date)) / 60 AS minutos
+              FROM forum_reposicion_proceso WHERE state IN ('cola', 'procesando') ORDER BY id""")
+        hora = lambda f: pytz.utc.localize(f).astimezone(pytz.timezone(ZONA)).strftime('%d/%m %H:%M')
+        return '; '.join(
+            f'{p["name"]} «{p["state"]}», creada el {hora(p["create_date"])}, {p["procesadas"] or 0} de {p["total"] or 0} '
+            f'reglas, último avance hace {p["minutos"]:.0f} min' + (
+                ' (estancada: cancelarla o reanudarla antes de seguir)' if p['minutos'] > TRABADA else '')
+            for p in procesos) or (
+                f'una tanda de reposición está trabajando ahora (candado {CANDADO_REPOSICION}), aunque ningún proceso '
+                f'figura en curso' if self.candado_ocupado(CANDADO_REPOSICION) else '')
+
+    def candado_ocupado(self, candado=CANDADO):
         return bool(self._consultar("""
             SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid = %s
                AND objsubid = 1 AND granted
                AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-             LIMIT 1""", [CANDADO]))
+             LIMIT 1""", [candado]))
 
     def controlar_estado(self):
         avisos, automaticas = self.avisos_pendientes(), self.reglas_automaticas()
-        print(f'>> avisos de WIS sin terminar: {avisos} · reglas automáticas activas: {automaticas}')
+        decir(f'>> avisos de WIS sin terminar: {avisos} · reglas automáticas activas: {automaticas}')
+        cola = self._consultar("""
+            SELECT (SELECT count(*) FROM wis_picking_cola WHERE estado IN ('pendiente', 'procesando')) AS operaciones,
+                   (SELECT count(*) FROM wis_sync_queue WHERE estado IN ('pendiente', 'procesando')) AS productos,
+                   (SELECT count(*) FROM mail_mail WHERE state = 'outgoing') AS correos,
+                   (SELECT count(*) FROM sms_sms WHERE state = 'outgoing') AS sms""")[0]
+        decir(f'>> ya había en cola, y no lo toca: a WIS {cola["operaciones"]} operaciones y '
+              f'{cola["productos"]} productos; {cola["correos"]} correos y {cola["sms"]} SMS')
+        self.reposicion = self.reposicion_en_marcha()
+        if self.reposicion:
+            decir(f'>> reposición en marcha: {self.reposicion}')
         if self.modo == 'informe':
             if self.candado_ocupado():
-                print('>> OJO: el candado del cron 86 está tomado ahora')
+                decir('>> OJO: el candado del cron 86 está tomado ahora')
             return
+        if self.reposicion:
+            raise Freno(f'hay una reposición en marcha: {self.reposicion}')
         if avisos:
             raise Freno(f'hay {avisos} avisos de WIS pendientes o en proceso')
         if automaticas:
             if self.modo == 'commit':
                 raise Freno(f'hay {automaticas} reglas de reabastecimiento automáticas activas')
-            print('>> OJO: con reglas automáticas, commit no escribe')
+            decir('>> OJO: con reglas automáticas, commit no escribe')
 
-    def controlar_conteos(self, lineas, unidades):
+    def controlar_conteos(self, lineas, unidades, a_escribir):
         for nombre, esperado, encontrado in (('líneas', self.esperado_lineas, lineas),
                                              ('unidades', self.esperado_u, unidades)):
-            print(f'>> {nombre}: esperadas {esperado:g}, encontradas {encontrado:g}')
+            decir(f'>> {nombre}: esperadas {esperado:g}, encontradas {encontrado:g}')
             if abs(encontrado - esperado) > esperado * self.margen / 100 + EPS:
                 raise Freno(f'{nombre}: se esperaban {esperado:g} y se encontraron {encontrado:g}; '
                             f'el margen es {self.margen:g} %')
-        if unidades > self.limite + EPS:
-            raise Freno(f'la tienda baja {unidades:g} u. y el tope es {self.limite:g}')
+        if a_escribir > self.limite + EPS:
+            raise Freno(f'la tienda baja {a_escribir:g} u. y el tope es {self.limite:g}')
 
     # ------------------------------------------------ qué hacer
 
@@ -375,7 +578,15 @@ class Limpieza:
                    COALESCE(m.quantity, 0)::float8 AS reservada, m.procure_method,
                    COALESCE(m.propagate_cancel, false) AS propagate_cancel, m.location_id,
                    m.location_dest_id, m.group_id, m.rule_id,
-                   (um.factor / up.factor)::float8 AS factor, um.rounding::float8 AS redondeo
+                   (um.factor / up.factor)::float8 AS factor, um.rounding::float8 AS redondeo,
+                   -- El cron 86 trabaja por operación: toma las que están en «Listo» y tienen un envío
+                   -- hecho, y ahí cancela también las líneas que ya no esperan nada. Queda en «Listo» si
+                   -- conserva algo reservado, que la limpieza nunca toca.
+                   EXISTS (SELECT 1 FROM stock_move h
+                             JOIN stock_move_move_rel hr ON hr.move_dest_id = h.id
+                             JOIN stock_move ho ON ho.id = hr.move_orig_id AND ho.state = 'done'
+                            WHERE h.picking_id = m.picking_id AND h.state NOT IN ('done', 'cancel')
+                              AND h.quantity > 0) AS operacion_con_envio
               FROM stock_move m
               JOIN stock_picking p ON p.id = m.picking_id
               JOIN product_product pp ON pp.id = m.product_id
@@ -384,7 +595,7 @@ class Limpieza:
               JOIN uom_uom up ON up.id = pt.uom_id
              WHERE m.id = ANY(%s)""", [ids])}
         for rec in recs.values():
-            rec.update(salidas=[], enviada_b=0.0, recibida_b=0.0)
+            rec.update(salidas=[], enviada_b=0.0, recibida_b=0.0, recibida_segura_b=0.0)
         for f in self._consultar("""
                 SELECT r.move_dest_id AS rec_id, o.id, o.state AS estado,
                        o.product_qty::float8 AS pedida_b,
@@ -400,25 +611,37 @@ class Limpieza:
             rec['salidas'].append(f)
             if f['estado'] == 'done':
                 rec['enviada_b'] += f['hecha_b']
-        # Lo ya recibido de esos envíos, aunque haya sido en otra recepción (un saldo).
+        # Lo ya recibido de esos envíos, aunque haya sido en otra recepción (un saldo). Si esa otra
+        # también se alimentó de envíos ajenos, de los propios salió con certeza sólo lo que no
+        # pudo venir de los ajenos.
         for f in self._consultar("""
-                SELECT x.rec_id, sum(COALESCE(d.quantity, 0) / u.factor * up.factor)::float8 AS recibida_b
+                SELECT x.rec_id, (COALESCE(d.quantity, 0) / u.factor * up.factor)::float8 AS recibida_b,
+                       COALESCE(sum(COALESCE(o.quantity, 0) / u.factor * up.factor)
+                                FILTER (WHERE propio.move_dest_id IS NOT NULL), 0)::float8 AS propia_b,
+                       COALESCE(sum(COALESCE(o.quantity, 0) / u.factor * up.factor)
+                                FILTER (WHERE propio.move_dest_id IS NULL), 0)::float8 AS ajena_b
                   FROM (SELECT DISTINCT r.move_dest_id AS rec_id, r2.move_dest_id AS id
                           FROM stock_move_move_rel r
                           JOIN stock_move o ON o.id = r.move_orig_id AND o.state = 'done'
                           JOIN stock_move_move_rel r2 ON r2.move_orig_id = o.id
                          WHERE r.move_dest_id = ANY(%s)) x
                   JOIN stock_move d ON d.id = x.id AND d.state = 'done'
+                  JOIN stock_move_move_rel de ON de.move_dest_id = d.id
+                  JOIN stock_move o ON o.id = de.move_orig_id AND o.state = 'done'
+                  LEFT JOIN stock_move_move_rel propio ON propio.move_orig_id = o.id
+                                                      AND propio.move_dest_id = x.rec_id
                   JOIN product_product pp ON pp.id = d.product_id
                   JOIN product_template pt ON pt.id = pp.product_tmpl_id
                   JOIN uom_uom u ON u.id = d.product_uom
                   JOIN uom_uom up ON up.id = pt.uom_id
-                 GROUP BY x.rec_id""", [ids]):
-            recs[f['rec_id']]['recibida_b'] = f['recibida_b']
+                 GROUP BY x.rec_id, d.id, d.quantity, u.factor, up.factor""", [ids]):
+            rec = recs[f['rec_id']]
+            rec['recibida_b'] += f['recibida_b']
+            rec['recibida_segura_b'] += min(max(f['recibida_b'] - f['ajena_b'], 0.0), f['propia_b'])
         return recs
 
     @staticmethod
-    def decidir_recepcion(rec, lineas):
+    def decidir_recepcion(rec, lineas, recibida='recibida_segura_b'):
         """Cuánto sigue pidiendo la recepción cuando se bajan `lineas`, en su unidad.
 
         Nunca menos que lo reservado en Tránsito, ni que lo que todavía puede llegar por todas
@@ -429,7 +652,7 @@ class Limpieza:
         quedan = {l['id']: l['pedida_b'] - l['baja_b'] for l in lineas}
         puede_llegar = sum(quedan.get(s['id'], s['pedida_b']) for s in rec['salidas']
                            if s['estado'] not in ('done', 'cancel'))
-        puede_llegar += max(rec['enviada_b'] - rec['recibida_b'], 0.0)
+        puede_llegar += max(rec['enviada_b'] - rec[recibida], 0.0)
         queda_b = max(rec['pedida_b'] - sum(l['baja_b'] for l in lineas), puede_llegar, 0.0)
         # Se redondea para arriba: en docenas, 5 unidades por llegar son 1 docena, no 0.
         queda = math.ceil(queda_b * rec['factor'] / rec['redondeo'] - EPS) * rec['redondeo']
@@ -457,12 +680,66 @@ class Limpieza:
         grupos = []
         for rec_id, bajan in por_recepcion.items():
             rec = recs[rec_id]
+            if abs(self.decidir_recepcion(rec, bajan) - self.decidir_recepcion(rec, bajan, 'recibida_b')) > EPS:
+                # Según de qué envío haya salido lo que ya recibió otra, tendría que quedar en una
+                # cantidad o en otra: no se sabe, no se toca. La consulta de conteo no lo ve, así que
+                # se cuenta aparte para que los esperados sigan cerrando.
+                for linea in bajan:
+                    linea.update(motivo='REVISAR no se sabe cuánto le falta recibir: ' + linea['motivo'],
+                                 apartada_b=linea['baja_b'], baja_b=0.0, queda=linea['pedida'])
+                continue
             rec.update(paso='recepcion', motivo='por su salida', queda=self.decidir_recepcion(rec, bajan),
                        origenes=[(s['id'], s['estado'], s['pedida_b']) for s in rec['salidas']],
                        destinos=destinos[rec_id], libre_b=None)
             rec['baja_b'] = rec['pedida_b'] - rec['queda'] / rec['factor']
+            quedan = {l['id']: l['queda'] for l in bajan}
+            rec['sin_salida'] = rec['estado'] not in ('done', 'cancel') and rec['queda'] > EPS and not any(
+                quedan.get(o['id'], 1) > EPS for o in rec['salidas'] if o['estado'] not in ('done', 'cancel'))
+            if rec['sin_salida']:
+                rec['motivo'] = 'REVISAR recepción que queda sin salida abierta: ' + (
+                    'la cierra el cron 86' if rec['operacion_con_envio'] else 'no la cierra nadie')
             grupos.append({'salidas': bajan, 'recepcion': rec})
         return lineas, sorted(grupos, key=lambda g: g['salidas'][0]['id'])
+
+    def compartidos_de_mas(self, lineas):
+        """Salidas con preparo compartido que juntas piden más de lo que él puede dar, para la lista.
+
+        Se suman por grupo: todas las salidas unidas por preparos vivos en común.
+        """
+        lineas = {l['id']: l for l in lineas if l['motivo'] == 'origen compartido'}
+        abierto = lambda vinculos: {i: c for i, estado, c in vinculos if estado not in ('done', 'cancel')}
+        preparos = {i for l in lineas.values() for i in abierto(l['origenes'])}
+        salidas = self._vinculos('move_orig_id', 'move_dest_id', list(preparos)) if preparos else {}
+        de_mas, vistos = [], set()
+        for linea in lineas.values():
+            grupo, pendientes, dan, piden = set(), {linea['id']}, {}, {}
+            while pendientes - grupo:
+                i = (pendientes - grupo).pop()
+                grupo.add(i)
+                if i not in lineas:
+                    continue                    # otra salida del mismo preparo: suma, pero no se lista
+                for preparo, cantidad in abierto(lineas[i]['origenes']).items():
+                    dan[preparo] = cantidad
+                    piden.update(abierto(salidas[preparo]))
+                    pendientes |= set(abierto(salidas[preparo]))
+            if linea['id'] not in vistos and sum(piden.values()) - sum(dan.values()) > EPS:
+                motivo = (f'REVISAR preparo compartido: sus salidas piden {sum(piden.values()):g} u. '
+                          f'y puede dar {sum(dan.values()):g}')
+                de_mas += [dict(lineas[i], motivo=motivo) for i in sorted(grupo) if i in lineas]
+            vistos |= grupo
+        return de_mas
+
+    def nuevos_de_menos(self, lineas):
+        """Pedidos nuevos cuyo preparo pide menos que la salida: [(salida nueva o no, u. de más)]."""
+        faltan = {}
+        for l in lineas:
+            if l['motivo'] == 'pedido nuevo':
+                falta = l['pedida_b'] - sum(c for _i, estado, c in l['origenes'] if estado not in ('done', 'cancel'))
+                if falta > EPS:
+                    faltan[l['id']] = falta
+        return [(f['nueva'], faltan[f['id']]) for f in self._consultar("""
+            SELECT m.id, GREATEST(m.create_date, p.create_date) >= '2026-12-24 20:07:00' AS nueva
+              FROM stock_move m JOIN stock_picking p ON p.id = m.picking_id WHERE m.id = ANY(%s)""", [list(faltan)])]
 
     def _vinculos(self, desde, hacia, ids):
         vinculos = defaultdict(list)
@@ -483,38 +760,70 @@ class Limpieza:
 
     def abrir_csv(self, salida, parte):
         momento = self.ahora().strftime('%Y%m%d_%H%M%S')
-        ruta = os.path.join(self.carpeta, f'3911_{self.modo}_{salida}_{momento}_{parte}.csv')
-        descriptor = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        archivo = os.fdopen(descriptor, 'w', newline='', encoding='utf-8')
+        ruta = os.path.join(self.carpeta, f'3911_{self.PREFIJO}{self.modo}_{salida}_{momento}_{parte}.csv')
+        registro = Registro(ruta)
         self.archivos.append(ruta)
-        escritor = csv.DictWriter(archivo, COLUMNAS)
-        escritor.writeheader()
-        return archivo, escritor
+        # De qué base, tienda y corrida es: va primero, para que esté aunque el proceso muera.
+        registro.agregar([{
+            'corrida': self.corrida, 'momento': self.ahora().strftime('%Y-%m-%d %H:%M:%S'), 'paso': 'inicio',
+            'detalle': json.dumps(dict(self.identidad(), salida=salida, modo=self.modo,
+                                       clase=self.PREFIJO or 'limpieza'), ensure_ascii=False)}])
+        return registro
 
-    def escribir(self, destino, filas, resultado, tanda='', estados=None, detalle=''):
-        archivo, escritor = destino
-        vinculos = lambda lista: ' '.join(f'{i}:{estado}:{cantidad:g}' for i, estado, cantidad in lista)
+    @staticmethod
+    def texto_vinculos(lista):
+        return ' '.join(f'{i}:{estado}:{cantidad:g}' for i, estado, cantidad in lista)
+
+    def filas_csv(self, filas, resultado, tanda='', despues=None, detalle='', transaccion=''):
+        salida = []
         for f in filas:
-            escritor.writerow({
-                'momento': self.ahora().strftime('%Y-%m-%d %H:%M:%S'), 'resultado': resultado,
-                'tanda': tanda, 'paso': f['paso'], 'accion': self.accion(f), 'motivo': f['motivo'],
-                'move_id': f['id'], 'picking_id': f['picking_id'], 'operacion': f['operacion'],
+            d = (despues or {}).get(f['id'], {})
+            salida.append({
+                'corrida': self.corrida, 'momento': self.ahora().strftime('%Y-%m-%d %H:%M:%S'),
+                'resultado': resultado, 'tanda': tanda, 'transaccion': transaccion,
+                'cadena': f['id'] if f['paso'] == 'recepcion' else f.get('recepcion_id'),
+                'paso': f['paso'], 'accion': self.accion(f), 'motivo': f['motivo'],
+                'move_id': f['id'], 'move_id_nuevo': d.get('id_nuevo'), 'picking_id': f['picking_id'],
+                'picking_id_nuevo': d.get('picking_nuevo'), 'operacion': f['operacion'],
                 'tipo_id': f['tipo_id'], 'estado_operacion_antes': f['estado_op'],
-                'producto_id': f['product_id'], 'producto_codigo': f['codigo'] or '', 'uom_id': f['uom_id'],
+                'producto_id': f['product_id'], 'producto_codigo': f['codigo'], 'uom_id': f['uom_id'],
                 'cantidad_antes': f'{f["pedida"]:g}', 'cantidad_despues': f'{f["queda"]:g}',
                 'reservada_antes': f'{f["reservada"]:g}', 'unidades_que_bajan': f'{f["baja_b"]:g}',
-                'estado_antes': f['estado'], 'estado_despues': (estados or {}).get(f['id'], ''),
+                'estado_antes': f['estado'], 'estado_despues': d.get('estado'),
                 'ubicacion_origen_id': f['location_id'], 'ubicacion_destino_id': f['location_dest_id'],
                 'grupo_id': f['group_id'], 'regla_id': f['rule_id'], 'metodo_antes': f['procure_method'],
-                'propagate_cancel_antes': f['propagate_cancel'],
-                'tienda': self.tienda,
-                'stock_libre_salida': '' if f['libre_b'] is None else f'{f["libre_b"]:g}',
-                'stock_neto_salida': '' if f['libre_b'] is None else f'{f["neto_b"]:g}',
-                'origenes': vinculos(f['origenes']), 'destinos': vinculos(f['destinos']),
+                'metodo_despues': d.get('metodo'), 'propagate_cancel_antes': f['propagate_cancel'],
+                'propagate_cancel_despues': d.get('propagate'), 'tienda': self.tienda,
+                'stock_libre_salida': None if f['libre_b'] is None else f'{f["libre_b"]:g}',
+                'stock_neto_salida': None if f['libre_b'] is None else f'{f["neto_b"]:g}',
+                'origenes': self.texto_vinculos(f['origenes']),
+                'origenes_despues': self.texto_vinculos(d.get('origenes', [])),
+                'destinos': self.texto_vinculos(f['destinos']),
+                'destinos_despues': self.texto_vinculos(d.get('destinos', [])),
                 'detalle': detalle,
             })
-        archivo.flush()
-        os.fsync(archivo.fileno())
+        return salida
+
+    def escribir(self, registro, filas, resultado, **datos):
+        registro.agregar(self.filas_csv(filas, resultado, **datos))
+
+    def cerrar_registro(self, registro, salida, corte):
+        """Cómo quedó cada operación tocada, y una fila final: sin ella el CSV está incompleto."""
+        base = {'corrida': self.corrida, 'momento': self.ahora().strftime('%Y-%m-%d %H:%M:%S')}
+        operaciones = self._consultar(
+            'SELECT id, name, state FROM stock_picking WHERE id = ANY(%s) ORDER BY id',
+            [sorted(self.operaciones)])
+        cierre = {'lineas': self.guardadas[0], 'unidades': round(self.guardadas[1], 4), 'corte': corte[:300]}
+        registro.agregar(
+            [dict(base, paso='operacion', picking_id=o['id'], operacion=o['name'],
+                  estado_operacion_despues=o['state']) for o in operaciones]
+            + [dict(base, paso='cierre', detalle=json.dumps(cierre, ensure_ascii=False))])
+
+    def identidad(self):
+        """Qué base es, para que el CSV de una no se use en otra."""
+        return self._consultar("""
+            SELECT current_database() AS base,
+                   (SELECT value FROM ir_config_parameter WHERE key = 'database.uuid') AS uuid""")[0]
 
     # ------------------------------------------------ una tanda
 
@@ -540,12 +849,21 @@ class Limpieza:
             [list(operaciones)])}
         return movimientos, pickings
 
+    def con_envio_en_cola(self, grupos):
+        """Operaciones de la tanda, preparos incluidos, que todavía están por salir a WIS."""
+        filas = self._filas(grupos)
+        moves = {i for f in filas for i, _e, _c in f['origenes']} | {f['id'] for f in filas}
+        return {f['id'] for f in self._consultar("""
+            SELECT m.id FROM stock_move m JOIN wis_picking_cola c ON c.picking_id = m.picking_id
+             WHERE m.id = ANY(%s) AND c.estado IN ('pendiente', 'procesando')""", [list(moves)])}
+
     def separar(self, salida, grupos):
         """Bloquea, relee y separa lo que sigue igual que en el plan de lo que no.
 
         Devuelve (grupos frescos a escribir, [(grupo del plan, por qué se saltea)]).
         """
         movimientos, pickings = self.bloquear(grupos)
+        en_cola = self.con_envio_en_cola(grupos)
         _lineas, frescos = self.planificar(salida, [l['id'] for g in grupos for l in g['salidas']])
         frescos = {g['recepcion']['id']: g for g in frescos}
         # Lo hecho y lo cancelado no aparece entre las líneas abiertas: se busca el estado aparte.
@@ -566,6 +884,8 @@ class Limpieza:
                 saltear.append((grupo, 'ya estaba cancelada o hecha'))
             elif not necesarios <= movimientos or not {f['picking_id'] for f in filas} <= pickings:
                 saltear.append((grupo, 'bloqueada por otra sesión'))
+            elif en_cola & ({f['id'] for f in filas} | {i for f in filas for i, _e, _c in f['origenes']}):
+                saltear.append((grupo, 'tiene un envío a WIS en cola'))
             elif not fresco or firma(fresco) != firma(grupo):
                 saltear.append((grupo, 'cambió mientras corría'))
             else:
@@ -612,6 +932,14 @@ class Limpieza:
             for move in Move.browse(ids['recepcion', 'bajar']):
                 move.write({'product_uom_qty': queda[move.id]})
             cancelar_rec._action_cancel()
+            # Al cancelar su última salida abierta, el core le quita el vínculo a la recepción que
+            # queda viva y la pasa a make_to_stock: el planificador le reservaría en Tránsito
+            # mercadería de otro pedido. Se le devuelven los dos.
+            for f in filas:
+                if f['paso'] == 'recepcion' and self.accion(f) != 'cancelar' and f['estado'] not in ('done', 'cancel'):
+                    rec, vinculos = Move.browse(f['id']), [i for i, _e, _c in f['origenes']]
+                    if set(rec.move_orig_ids.ids) != set(vinculos) or rec.procure_method != f['procure_method']:
+                        rec.write({'move_orig_ids': [(6, 0, vinculos)], 'procure_method': f['procure_method']})
             self.env.flush_all()
 
     def verificar(self, filas, antes, colas, envio, tanda):
@@ -634,56 +962,148 @@ class Limpieza:
                 raise Freno(f'el movimiento {move_id} quedó en {valores}, distinto de lo decidido')
         if wis != antes[1]:
             raise Freno('cambió el estado de WIS de una operación')
+        self.nada_para_salir(filas, colas, envio)
+        despues = self.como_quedo(filas)
+        for f in filas:
+            d = despues[f['id']]
+            viva = d['estado'] != 'cancel'
+            # Lo que sigue vivo conserva vínculos y método; lo cancelado suelta sus orígenes.
+            bien = [i for i, _e, _c in d['origenes']] == [i for i, _e, _c in f['origenes'] if viva]
+            if viva and f['estado'] not in ('done', 'cancel'):
+                bien = (bien and [i for i, _e, _c in d['destinos']] == [i for i, _e, _c in f['destinos']]
+                        and (d['metodo'], d['propagate']) == (f['procure_method'], f['propagate_cancel']))
+            if not bien and f['estado'] not in ('done', 'cancel'):
+                raise Freno(f'el movimiento {f["id"]} quedó con otros vínculos o método: {d}')
+        return despues
+
+    def nada_para_salir(self, filas, colas, envio):
+        """Ni a WIS ni por correo o SMS, por ninguno de los caminos del módulo."""
         pendientes = {k: v for k, v in self.cr.precommit.data.items() if v and str(k).startswith('wis')}
         if pendientes:
             raise Freno(f'quedó un envío a WIS para el final de la transacción: {sorted(pendientes)}')
-        despues = self._colas()
-        if despues != colas:
-            raise Freno(f'quedó algo en cola para salir: {[t for t in colas if colas[t] != despues[t]]}')
+        ahora = self._colas()
+        if ahora != colas:
+            raise Freno(f'quedó algo en cola para salir: {[t for t in colas if colas[t] != ahora[t]]}')
         # El registro de envíos se escribe desde otra conexión: desde ésta no se ve.
         with self.env.registry.cursor() as otro:
             otro.execute('SELECT count(*) FROM wis_envio_log WHERE id > %s AND picking_ref = ANY(%s)',
                          [envio, list({f['picking_id'] for f in filas})])
             if otro.fetchone()[0]:
                 raise Freno('salió un envío a WIS por una operación de la tanda')
-        return {move_id: valores[0] for move_id, valores in movimientos.items() if move_id in propias}
+
+    def como_quedo(self, filas):
+        ids = [f['id'] for f in filas]
+        origenes = self._vinculos('move_dest_id', 'move_orig_id', ids)
+        destinos = self._vinculos('move_orig_id', 'move_dest_id', ids)
+        return {f['id']: dict(f, origenes=origenes[f['id']], destinos=destinos[f['id']])
+                for f in self._consultar("""
+                    SELECT id, state AS estado, procure_method AS metodo,
+                           COALESCE(propagate_cancel, false) AS propagate
+                      FROM stock_move WHERE id = ANY(%s)""", [ids])}
 
     def hacer_tanda(self, salida, numero, grupos, destino):
         self._nueva_transaccion()
         self.punto('antes_de_bloquear', numero)
         seguir, saltear = self.separar(salida, grupos)
-        estados, filas = {}, self._filas(seguir)
+        despues, filas = {}, self._filas(seguir)
         if seguir:
             antes, colas, envio = self._foto(filas), self._colas(), self._ultimo_envio()
             self.punto('antes_de_escribir', numero)
             self.aplicar(seguir)
             self.punto('antes_de_verificar', numero)
-            estados = self.verificar(filas, antes, colas, envio, numero)
+            despues = self.verificar(filas, antes, colas, envio, numero)
         lineas = [f for f in filas if f['paso'] == 'salida']
         unidades = sum(f['baja_b'] for f in lineas)
-        if self.modo == 'commit':
+        tanda = {'numero': numero, 'grupos': grupos, 'filas': filas, 'despues': despues, 'saltear': saltear,
+                 'lineas': len(lineas), 'unidades': unidades, 'transaccion': ''}
+        if self.modo == 'commit' and filas:
             if self.guardadas[1] + unidades > self.limite + EPS:
                 raise Freno(f'con esta tanda se pasa el tope de {self.limite:g} u.')
-            try:
-                self.cr.commit()
-            except Exception:
-                self.escribir(destino, filas, 'SIN CONFIRMAR: mirar en la base', numero, estados)
-                for g in grupos:
-                    g['escrito'] = True
-                raise
-            resultado = 'guardado'
+            tanda['transaccion'] = self._consultar('SELECT txid_current() AS n')[0]['n']
+            self.escribir(destino, filas, 'por guardar', tanda=numero, despues=despues,
+                          transaccion=tanda['transaccion'])
+            self.en_curso = tanda
+            self.punto('antes_de_guardar', numero)
+            aparecido = self.stock_aparecido(salida, filas)
+            if aparecido:
+                raise StockNuevo(f'apareció stock libre en la Salida de {len(aparecido)} productos')
+            self.cr.commit()
+            self.punto('despues_de_guardar', numero)
+            self.anotar_tanda(destino, tanda, 'guardado')
         else:
             self._nueva_transaccion()
-            resultado = 'ensayado y deshecho'
-        self.guardadas[0] += len(lineas)
-        self.guardadas[1] += unidades
-        self.escribir(destino, filas, resultado, numero, estados)
-        for grupo, porque in saltear:
-            self.escribir(destino, self._filas([grupo]), f'salteado: {porque}', numero)
+            self.anotar_tanda(destino, tanda, 'ensayado y deshecho')
+
+    def anotar_tanda(self, destino, tanda, resultado, detalle=''):
+        """El resultado de una tanda y lo que se salteó en ella, en un solo bloque."""
+        if resultado in ('guardado', 'ensayado y deshecho') and not tanda.get('contada'):
+            tanda['contada'] = True
+            self.guardadas[0] += tanda['lineas']
+            self.guardadas[1] += tanda['unidades']
+            self.operaciones |= {f['picking_id'] for f in tanda['filas']}
+        numero = tanda['numero']
+        filas = self.filas_csv(tanda['filas'], resultado, tanda=numero, despues=tanda['despues'],
+                               detalle=detalle, transaccion=tanda['transaccion'])
+        for grupo, porque in tanda['saltear']:
+            filas += self.filas_csv(self._filas([grupo]), f'salteado: {porque}', tanda=numero)
+        destino.agregar(filas)
+        self.en_curso = None
+        for grupo, porque in tanda['saltear']:
             self.resumen[f'salteado: {porque}'][0] += len(grupo['salidas'])
             self.resumen[f'salteado: {porque}'][1] += sum(l['baja_b'] for l in grupo['salidas'])
-        for g in grupos:
+        for g in tanda['grupos']:
             g['escrito'] = True
+
+    def resolver_en_curso(self, destino, porque):
+        """La corrida se cortó con una tanda anotada «por guardar»: la base dice si quedó."""
+        tanda = self.en_curso
+        estado = self.estado_transaccion(tanda['transaccion'])
+        resultado = {'committed': 'guardado', 'aborted': 'deshecho'}.get(estado, 'SIN CONFIRMAR: mirar en la base')
+        if resultado.startswith('SIN'):
+            self.sin_confirmar = True
+            decir(f'>> ATENCIÓN: no se pudo saber si la tanda {tanda["numero"]} quedó guardada. Transacción '
+                  f'{tanda["transaccion"]}. La vuelta atrás lo resuelve mirando la base')
+        try:
+            self.anotar_tanda(destino, tanda, resultado, porque[:300])
+        except OSError as error:
+            self.en_curso = None
+            for g in tanda['grupos']:
+                g['escrito'] = True
+            if resultado != 'deshecho':
+                self.sin_confirmar = True
+                decir(f'>> ATENCIÓN: la tanda {tanda["numero"]} quedó «{resultado}» en la base y no se pudo '
+                      f'confirmar en el CSV ({error}). Figura como «por guardar». Transacción '
+                      f'{tanda["transaccion"]}. Movimientos: {" ".join(str(f["id"]) for f in tanda["filas"])}')
+
+    def estado_transaccion(self, transaccion):
+        """'committed', 'aborted' o None si no se puede saber. No depende de lo que cambió otro."""
+        for _intento in range(3):
+            try:
+                if self.cr.closed:
+                    raise psycopg2.InterfaceError('conexión cerrada')
+                self._nueva_transaccion()
+                estado = self._consultar('SELECT txid_status(%s) AS estado', [transaccion])[0]['estado']
+            except psycopg2.Error:
+                try:
+                    with self.env.registry.cursor() as otro:
+                        otro.execute('SELECT txid_status(%s)', [transaccion])
+                        estado = otro.fetchone()[0]
+                except psycopg2.Error:
+                    estado = None
+            if estado in ('committed', 'aborted'):
+                return estado
+            time.sleep(1)
+        return None
+
+    @contextlib.contextmanager
+    def cortes(self, accion):
+        """Durante el bloque, Ctrl-C, un kill o el cierre de la sesión hacen `accion`."""
+        anteriores = {s: signal.signal(s, accion) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        try:
+            yield
+        finally:
+            for senal, anterior in anteriores.items():
+                signal.signal(senal, anterior)
 
     def recorrer(self, salida, grupos, destino):
         """Todas las tandas. Devuelve por qué se cortó, o '' si terminó."""
@@ -696,41 +1116,132 @@ class Limpieza:
             cuenta += len(grupo['salidas'])
         if actual:
             tandas.append(actual)
-        corte, inicio, tanda = '', time.time(), []
+        corte, inicio, tanda, numero = '', time.time(), [], 0
+        self.avisos_ajenos = set()
+
+        def cortar(senal, _marco):
+            raise Cortado(signal.Signals(senal).name)
         try:
-            for numero, tanda in enumerate(tandas, 1):
-                if self.modo == 'commit' and not self.en_horario():
-                    corte = f'fuera de hora (corte a las {self.hora_corte})'
-                    break
-                for intento in (1, 2):
-                    try:
-                        self.hacer_tanda(salida, numero, tanda, destino)
+            with self.cortes(cortar):
+                for numero, tanda in enumerate(tandas, 1):
+                    if self.modo == 'commit' and not self.en_horario():
+                        corte = f'fuera de hora (corte a las {self.hora_corte})'
+                        tanda = []
                         break
-                    except CHOQUES as error:
-                        self._nueva_transaccion()
-                        if any(g.get('escrito') for g in tanda):
-                            raise
-                        if intento == 2:
-                            porque = f'choque con otra sesión ({type(error).__name__})'
-                            self.escribir(destino, self._filas(tanda), 'deshecho', numero, detalle=porque)
-                            self.resumen[f'deshecho: {porque}'][0] += sum(len(g['salidas']) for g in tanda)
-                            for g in tanda:
-                                g['escrito'] = True
-                print(f'>> tanda {numero}/{len(tandas)} · {self.guardadas[0]} líneas, '
-                      f'{self.guardadas[1]:g} u. · {time.time() - inicio:.0f} s', flush=True)
-        except BaseException as error:  # noqa: BLE001 - también Ctrl-C: se deja escrito dónde quedó
-            self._nueva_transaccion()
+                    self._nueva_transaccion()
+                    reposicion = self.reposicion_en_marcha()
+                    aviso = f'empezó una reposición: {reposicion}' if reposicion else self.aviso_nuevo(salida)
+                    if aviso:
+                        corte, tanda = f'{aviso}; retomar con conteos nuevos', []
+                        break
+                    self.intentar_tanda(salida, numero, tanda, destino)
+                    decir(f'>> tanda {numero}/{len(tandas)} · {self.guardadas[0]} líneas, '
+                          f'{self.guardadas[1]:g} u. · {time.time() - inicio:.0f} s')
+        except BaseException as error:  # noqa: BLE001 - también las señales: se deja escrito dónde quedó
             corte = str(error) if isinstance(error, Freno) else f'{type(error).__name__}: {error}'
-            sin_anotar = [g for g in tanda if not g.get('escrito')]
-            self.escribir(destino, self._filas(sin_anotar), 'deshecho', numero, detalle=corte[:300])
-            for g in tanda:
-                g['escrito'] = True
-        faltan = [g for g in grupos if not g.get('escrito')]
-        if faltan:
-            self.escribir(destino, self._filas(faltan), 'no se llegó', detalle=corte[:300])
-            self.resumen['no se llegó'][0] += sum(len(g['salidas']) for g in faltan)
+        with self.cortes(signal.SIG_IGN):
+            if self.en_curso:
+                self.resolver_en_curso(destino, corte)
+            with contextlib.suppress(psycopg2.Error):
+                self._nueva_transaccion()
+            try:
+                sin_anotar = [g for g in tanda if not g.get('escrito')] if corte else []
+                if sin_anotar:
+                    self.escribir(destino, self._filas(sin_anotar), 'deshecho', tanda=numero, detalle=corte[:300])
+                    for g in sin_anotar:
+                        g['escrito'] = True
+                faltan = [g for g in grupos if not g.get('escrito')]
+                if faltan:
+                    self.resumen['no se llegó'][0] += sum(len(g['salidas']) for g in faltan)
+                    self.escribir(destino, self._filas(faltan), 'no se llegó', detalle=corte[:300])
+                self.cerrar_registro(destino, salida, corte)
+            except (OSError, psycopg2.Error) as error:
+                corte = corte or f'{type(error).__name__}: {error}'
+                decir(f'>> ATENCIÓN: no se pudo terminar el CSV de resultado ({error}). '
+                      f'Lo guardado figura ahí como «por guardar» o «guardado»')
         self.segundos = time.time() - inicio
         return corte
+
+    def marcar_avisos(self):
+        """Desde dónde un aviso de WIS es nuevo. Se llama antes de armar el plan."""
+        self.desde_avisos = self._consultar("""
+            SELECT COALESCE(max(id), 0) AS ultimo, now() AT TIME ZONE 'UTC' AS hora,
+                   (SELECT COALESCE(max(id), 0) FROM stock_move) AS movimiento FROM wis_notificacion""")[0]
+
+    def contar_nuevos(self):
+        """Movimientos que otros crearon en esta Salida desde que se armó el plan. Sólo informa."""
+        n = self._consultar("""
+            SELECT count(*) AS n, COALESCE(sum(product_qty), 0)::float8 AS u FROM stock_move
+             WHERE id > %s AND location_id = %s AND id <> ALL(%s)""",
+                            [self.desde_avisos['movimiento'], self.sucursal, sorted(self.propios)])[0]
+        decir(f'   movimientos nuevos de otros en esta Salida durante la corrida: {n["n"]}, {n["u"]:g} u. (no se tocaron)')
+        return n['n']
+
+    def aviso_nuevo(self, salida):
+        """Por qué hay que parar, o '' si no llegó nada de esta tienda desde que se armó el plan.
+
+        Mira los avisos nuevos en cualquier estado y los viejos que se tocaron (un reproceso).
+        """
+        for aviso in self._consultar("""
+                SELECT id, tipo, COALESCE(payload, '') AS payload FROM wis_notificacion
+                 WHERE id > %s OR write_date > %s ORDER BY id""",
+                                     [self.desde_avisos['ultimo'], self.desde_avisos['hora']]):
+            codigos = set(CODIGO_EN_AVISO.findall(aviso['payload']))
+            de_aca = self._consultar("""
+                SELECT p.codigo_unico AS codigo,
+                       bool_or(m.location_id = %s OR m.location_dest_id = %s
+                               OR p.location_id = %s OR p.location_dest_id = %s) AS esta
+                  FROM stock_picking p LEFT JOIN stock_move m ON m.picking_id = p.id
+                 WHERE p.codigo_unico = ANY(%s) GROUP BY p.codigo_unico""", [salida] * 4 + [list(codigos)])
+            if any(f['esta'] for f in de_aca):
+                return f'llegó un aviso de WIS de esta tienda ({aviso["tipo"]}, id {aviso["id"]})'
+            if not codigos or {f['codigo'] for f in de_aca} != codigos:
+                return f'llegó un aviso de WIS y no se sabe de qué tienda es ({aviso["tipo"]}, id {aviso["id"]})'
+            self.avisos_ajenos.add(aviso['id'])
+        return ''
+
+    def stock_aparecido(self, salida, filas):
+        """Productos de la tanda con stock libre en la Salida ahora, leído desde otra conexión."""
+        with self.env.registry.cursor() as otro:
+            otro.execute("""
+                SELECT DISTINCT q.product_id
+                  FROM stock_location s
+                  JOIN stock_location l ON l.parent_path LIKE s.parent_path || '%%'
+                  JOIN stock_quant q ON q.location_id = l.id
+                 WHERE s.id = %s AND q.product_id = ANY(%s) AND q.quantity - q.reserved_quantity > 0.0001""",
+                         [salida, list({f['product_id'] for f in filas})])
+            return [f[0] for f in otro.fetchall()]
+
+    def intentar_tanda(self, salida, numero, tanda, destino):
+        """Una tanda; si choca con otra sesión se deshace y se repite una vez."""
+        for _vez in range(5):
+            try:
+                return self._intentar_tanda(salida, numero, tanda, destino)
+            except StockNuevo as error:
+                self.en_curso['saltear'] = []       # se anotan cuando se decida de nuevo
+                self.resolver_en_curso(destino, str(error))
+                self._nueva_transaccion()
+                for g in tanda:
+                    g.pop('escrito', None)
+                decir(f'>> tanda {numero}: {error}; se deshizo y se decide de nuevo')
+        raise Freno(f'en la tanda {numero} sigue apareciendo stock en la Salida')
+
+    def _intentar_tanda(self, salida, numero, tanda, destino):
+        for intento in (1, 2):
+            try:
+                return self.hacer_tanda(salida, numero, tanda, destino)
+            except CHOQUES as error:
+                porque = f'choque con otra sesión ({type(error).__name__})'
+                if self.en_curso:
+                    self.resolver_en_curso(destino, porque)
+                    if all(g.get('escrito') for g in tanda):
+                        return None
+                self._nueva_transaccion()
+                if intento == 2:
+                    self.escribir(destino, self._filas(tanda), 'deshecho', tanda=numero, detalle=porque)
+                    self.resumen[f'deshecho: {porque}'][0] += sum(len(g['salidas']) for g in tanda)
+                    for g in tanda:
+                        g['escrito'] = True
 
     # ------------------------------------------------ corrida
 
@@ -742,62 +1253,86 @@ class Limpieza:
         tocadas, unidades = len(a_tocar), round(sum(l['baja_b'] for l in a_tocar), 4)
         recs = [g['recepcion'] for g in grupos if self.accion(g['recepcion']) != 'nada']
         self.tienda = self.salidas[salida].replace('POLO/Salida', '').strip() or 'POLO/Salida'
-        print(f'\n== {self.salidas[salida]} (ubicación {salida}) · {self.modo} · '
+        decir(f'\n== {self.salidas[salida]} (ubicación {salida}) · {self.modo} · '
               f'{self.ahora():%d/%m %H:%M} de Uruguay')
         motivos = defaultdict(lambda: [0, 0.0, 0.0])
         for l in lineas:
             m = motivos[(l['baja_b'] <= EPS, l['motivo'])]
             m[0], m[1], m[2] = m[0] + 1, m[1] + l['pedida_b'], m[2] + l['baja_b']
         for (queda, motivo), (n, pedidas, bajan) in sorted(motivos.items()):
-            print(f'   {"no se toca" if queda else "SE LIMPIA ":<10} {motivo:<58} {n:>7} líneas '
+            decir(f'   {"no se toca" if queda else "SE LIMPIA ":<10} {motivo:<58} {n:>7} líneas '
                   f'{pedidas:>10g} u. pedidas {bajan:>10g} u. bajan')
-        revisar = [l for l in lineas if l['motivo'].startswith('REVISAR')]
+        compartidas = self.compartidos_de_mas(lineas)
+        revisar = [l for l in lineas if l['motivo'].startswith('REVISAR')] + compartidas
+        de_menos = self.nuevos_de_menos(lineas)
+        apartadas = [l for l in lineas if l.get('apartada_b')]
+        contadas = tocadas + len(apartadas)
+        contadas_u = round(unidades + sum(l['apartada_b'] for l in apartadas), 4)
         libres = [l for l in revisar if l['libre_b'] > EPS]
-        print(f'   para revisar a mano: {len(revisar)} líneas, {sum(l["pedida_b"] for l in revisar):g} u. pedidas; '
+        decir(f'   para revisar a mano: {len(revisar)} líneas, {sum(l["pedida_b"] for l in revisar):g} u. pedidas; '
+              f'{sum(1 for l in revisar if "salida nueva" in l["motivo"])} creadas desde el 24/12 17:07, '
               f'{len(libres)} con stock libre en la Salida (se miran sólo los positivos), y en '
               f'{sum(1 for l in libres if l["neto_b"] <= EPS)} un negativo lo tapaba')
-        nuevas = [l for l in a_tocar if str(l['create_date']) >= '2026-12-24 20:07:00']
-        if nuevas:
-            print(f'   de las que se limpian, {len(nuevas)} salidas se crearon después del 24/12 17:07')
-        print(f'   recepciones a cambiar: {len(recs)}, {sum(r["baja_b"] for r in recs):g} u.')
-        print(f'   lectura: {lectura:.1f} s')
-        print(f'   ESPERADO_LINEAS={tocadas} ESPERADO_U={unidades:g} LIMITE_U={unidades:g}')
-        self.plan = {'lineas': lineas, 'grupos': grupos, 'n': tocadas, 'u': unidades}
+        nuevas = [u for nueva, u in de_menos if nueva]
+        decir(f'   salidas nuevas con preparo nuevo que pide de menos, sólo contadas: {len(nuevas)} líneas, '
+              f'{sum(nuevas):g} u.' + (f' (y {len(de_menos) - len(nuevas)} con la salida vieja)'
+                                       if len(nuevas) < len(de_menos) else ''))
+        decir(f'   recepciones a cambiar: {len(recs)}, {sum(r["baja_b"] for r in recs):g} u.')
+        colgadas = [g['recepcion'] for g in grupos if g['recepcion']['sin_salida']]
+        decir(f'   recepciones que quedan vivas sin salida abierta, para revisar: {len(colgadas)}, '
+              f'{sum(r["queda"] for r in colgadas):g} u.; {sum("no la cierra nadie" in r["motivo"] for r in colgadas)} '
+              f'no las cierra nadie')
+        decir(f'   lectura: {lectura:.1f} s')
+        if apartadas:
+            decir(f'   OJO: {len(apartadas)} líneas, {contadas_u - unidades:g} u., se apartaron porque no se sabe '
+                  f'cuánto les falta recibir. La consulta de conteo las cuenta, y los esperados también')
+        decir(f'   ESPERADO_LINEAS={contadas} ESPERADO_U={contadas_u:g} LIMITE_U={unidades:g}')
+        self.plan = {'lineas': lineas, 'grupos': grupos, 'n': tocadas, 'u': unidades,
+                     'nuevas_de_menos': (len(nuevas), sum(nuevas)),
+                     'contadas': (contadas, contadas_u)}
 
         if self.modo == 'commit':
-            self.controlar_conteos(tocadas, unidades)
+            self.controlar_conteos(contadas, contadas_u, unidades)
         planes = self.abrir_csv(salida, 'plan')
-        with planes[0]:
-            self.escribir(planes, self._filas(grupos),
-                          'sin escribir' if self.modo == 'informe' else 'plan, antes de escribir')
-            self.escribir(planes, [l for l in lineas if l['baja_b'] <= EPS], 'no se toca')
-        if revisar:
+        self.escribir(planes, self._filas(grupos),
+                      'sin escribir' if self.modo == 'informe' else 'plan, antes de escribir')
+        self.escribir(planes, [l for l in lineas if l['baja_b'] <= EPS], 'no se toca')
+        planes.cerrar()
+        if revisar or colgadas:
             aparte = self.abrir_csv(salida, 'revisar')
-            with aparte[0]:
-                self.escribir(aparte, revisar, 'no se toca')
+            self.escribir(aparte, revisar, 'no se toca')
+            self.escribir(aparte, colgadas, 'queda viva')
+            aparte.cerrar()
         if self.modo == 'informe':
             return ''
 
-        self.resumen.clear()
-        self.guardadas = [0, 0.0]
-        resultados = self.abrir_csv(salida, 'resultado')
-        with resultados[0]:
-            corte = self.recorrer(salida, grupos, resultados)
-        self._nueva_transaccion()
+        corte = self.ejecutar(salida, grupos)
         verbo = 'guardadas' if self.modo == 'commit' else 'ensayadas y deshechas'
-        print(f'\n== Resultado: {self.guardadas[0]} líneas {verbo}, {self.guardadas[1]:g} u.')
+        decir(f'\n== Resultado: {self.guardadas[0]} líneas {verbo}, {self.guardadas[1]:g} u.')
         for motivo, (n, u) in sorted(self.resumen.items()):
-            print(f'   {motivo}: {n} líneas' + (f', {u:g} u.' if u else ''))
+            decir(f'   {motivo}: {n} líneas' + (f', {u:g} u.' if u else ''))
         if self.guardadas[0]:
-            print(f'   {self.segundos:.1f} s · {1000 * self.segundos / self.guardadas[0]:.0f} ms por línea de '
+            decir(f'   {self.segundos:.1f} s · {1000 * self.segundos / self.guardadas[0]:.0f} ms por línea de '
                   f'salida · {60 * self.guardadas[0] / max(self.segundos, 0.001):.0f} líneas por minuto')
-        if self.modo == 'commit':
+        if self.modo == 'commit' and not corte:
             _lineas, quedan = self.planificar(salida)
             n = sum(len(g['salidas']) for g in quedan)
-            print(f'   quedan por limpiar ahora: {n} líneas' + (' (repetir con conteos nuevos)' if n else ''))
+            decir(f'   quedan por limpiar ahora: {n} líneas' + (' (repetir con conteos nuevos)' if n else ''))
             automaticas = self.reglas_automaticas()
             if automaticas:
-                print(f'   OJO: aparecieron {automaticas} reglas automáticas durante la corrida')
+                decir(f'   OJO: aparecieron {automaticas} reglas automáticas durante la corrida')
+        return corte
+
+    def ejecutar(self, salida, grupos):
+        self.resumen.clear()
+        self.guardadas, self.operaciones = [0, 0.0], set()
+        self.resultado = self.abrir_csv(salida, 'resultado')
+        try:
+            corte = self.recorrer(salida, grupos, self.resultado)
+        finally:
+            self.resultado.cerrar()
+        with contextlib.suppress(*SIN_CONEXION):
+            self._nueva_transaccion()
         return corte
 
     def correr(self):
@@ -823,17 +1358,39 @@ class Limpieza:
             try:
                 self._nueva_transaccion()
                 self.controlar_estado()
+                self.marcar_avisos()
                 corte = self.procesar(self.sucursal)
+                with contextlib.suppress(*SIN_CONEXION):
+                    self.nuevos_de_otros = self.contar_nuevos()
+                if self.avisos_ajenos:
+                    decir(f'   durante la corrida llegaron {len(self.avisos_ajenos)} avisos de WIS de otras tiendas')
             finally:
                 self.soltar_candado()
-        print('\n   CSV: ' + '\n        '.join(self.archivos))
+        decir('\n   CSV: ' + '\n        '.join(self.archivos))
+        if self.sin_confirmar:
+            raise SinConfirmar(f'se cortó: {corte}. Hay algo guardado sin confirmar en el CSV: ver arriba')
         if corte:
             raise Freno(f'se cortó: {corte}. Lo ya guardado y lo que faltó está en el CSV de resultado')
 
 
-if not globals().get('LIMPIEZA_SIN_CORRER'):
+def terminar(corrida):
+    """Corre y traduce cómo terminó a un mensaje y un código de salida."""
+    codigo = 0
     try:
-        Limpieza(env, os.environ).correr()  # noqa: F821 - `env` lo da odoo-bin shell
+        corrida.correr()
     except Freno as freno:
-        print(f'>> FRENO: {freno}', flush=True)
-        sys.exit(2)
+        decir(f'>> FRENO: {freno}')
+        codigo = freno.codigo
+    except SIN_CONEXION as error:
+        decir(f'>> FRENO: se perdió la conexión con la base: {str(error).strip()}')
+        codigo = 2
+    if codigo:
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout.flush()
+        if corrida.cr._cnx.closed:      # con la conexión rota, Odoo taparía el código con otro error
+            os._exit(codigo)
+        sys.exit(codigo)
+
+
+if not globals().get('LIMPIEZA_SIN_CORRER'):
+    terminar(Limpieza(env, os.environ))  # noqa: F821 - `env` lo da odoo-bin shell
