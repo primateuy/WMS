@@ -27,6 +27,14 @@ Modos:
 * **prueba** ejecuta cada tanda de verdad y la deshace.
 * **commit** guarda tanda por tanda, muestra el resultado y termina. No sigue con otra tienda.
 
+Antes de escribir comprueba que después se pueda volver atrás. Prueba y commit frenan, y nombran qué,
+si `stock_move` o `stock_picking` tienen una columna que no está en `COPIAR`, `NO_COPIAR` ni `PROPIAS`;
+si hay una relación con datos que no está en `RELACIONES`, o si una operación que se va a tocar está en
+un estado de WIS que no es el normal o es de una venta, una caja, fabricación, Setu o una devolución.
+
+**La vuelta atrás de la etapa 1 se hace antes de empezar la etapa 2.** Después, los preparos cambiaron y
+esas cadenas ya no se reponen.
+
 Deja en CARPETA: `_plan.csv` con todas las líneas y lo decidido, antes de escribir; `_revisar.csv`
 con las que tiene que mirar una persona, y en prueba y commit `_resultado.csv`, que dice qué se
 guardó, qué se deshizo y a qué no se llegó. Con ése vuelve atrás `volver_salidas_tienda.py`.
@@ -241,11 +249,97 @@ COLUMNAS = [
     'corrida', 'momento', 'resultado', 'tanda', 'transaccion', 'cadena', 'paso', 'accion', 'motivo',
     'move_id', 'move_id_nuevo', 'picking_id', 'picking_id_nuevo', 'operacion', 'tipo_id',
     'estado_operacion_antes', 'estado_operacion_despues', 'producto_id', 'producto_codigo', 'uom_id', 'cantidad_antes',
-    'cantidad_despues', 'reservada_antes', 'unidades_que_bajan', 'estado_antes', 'estado_despues',
+    'cantidad_despues', 'reservada_antes', 'picked_antes', 'unidades_que_bajan', 'estado_antes', 'estado_despues',
     'ubicacion_origen_id', 'ubicacion_destino_id', 'grupo_id', 'regla_id', 'metodo_antes',
     'metodo_despues', 'propagate_cancel_antes', 'propagate_cancel_despues', 'tienda', 'stock_libre_salida', 'stock_neto_salida', 'origenes', 'origenes_despues', 'destinos',
     'destinos_despues', 'detalle',
 ]
+
+
+def _columnas(*grupos):
+    """{columna: por qué}, a partir de (por qué, 'columna columna ...')."""
+    return {columna: porque for porque, columnas in grupos for columna in columnas.split()}
+
+
+# Qué se copia cuando la vuelta atrás crea de nuevo una operación o una línea. Las usan los dos scripts:
+# si la base tiene una columna que no está acá, la limpieza no escribe, porque después no se sabría
+# reponerla. Son las 65 y las 110 columnas de producción al 28/12/2026.
+COPIAR = {
+    'stock_picking': _columnas(
+        ('qué es y para quién', 'picking_type_id location_id location_dest_id partner_id company_id owner_id user_id '
+                                'carrier_id move_type priority origin note picking_properties'),
+        ('une la cadena', 'group_id'),
+        ('de qué operación es saldo; si la original está hecha, lo es de ella', 'backorder_id'),
+        ('con la fecha de hoy contaría como salida nueva', 'create_date date create_uid'),
+        ('los tres juntos, como estaban: así WIS la trata igual que a la original', 'codigo_unico idPedidoWMS wms_estado')),
+    'stock_move': _columnas(
+        ('qué pide', 'name product_id product_uom product_packaging_id description_picking sequence additional '
+                     'restrict_partner_id partner_id company_id picking_type_id location_id location_dest_id'),
+        ('del CSV: la limpieza lo cambió', 'product_uom_qty procure_method propagate_cancel'),
+        ('de dónde viene el pedido', 'origin group_id rule_id warehouse_id orderpoint_id purchase_line_id price_unit '
+                                     'to_refund priority'),
+        ('con la fecha de hoy contaría como salida nueva', 'create_date create_uid'),
+        ('para cuándo', 'date date_deadline reservation_date'))}
+# Lo que no se copia queda vacío o con el valor que Odoo le pone a una operación nueva, y se comprueba.
+_CFE = 'comprobante fiscal: diría que ya se emitió'
+_WIS = 'lo que WIS ya hizo con la original'
+_REMITO = 'impresión del remito de la original'
+_IMPORTACION = 'importaciones: no aplica a estas operaciones'
+NO_COPIAR = {
+    'stock_picking': _columnas(
+        (_CFE, 'cfe cfe_cae_auth cfe_cae_auth_date cfe_cae_exp_date cfe_cae_from cfe_cae_to cfe_cert cfe_contingencia '
+               'cfe_doct_num_contingencia cfe_emitido cfe_estado cfe_fecha_hora_firma cfe_hash cfe_serie_contingencia '
+               'cfe_serie_num cfe_state cfe_state_receptor cfe_type_received cfe_url_qr cfe_url_text data_sent uuid '
+               'active_document ucfe_codigo_seguridad ucfe_datos_cae ucfe_datos_qr ucfe_error ucfe_guid ucfe_mensaje '
+               'ucfe_pendiente_envio ucfe_serie_numero_cfe ucfe_state ucfe_ultima_consulta'),
+        (_WIS, 'wis_location_id wis_panel_id wms_cantidad_bultos wms_descripcion_camion wms_fecha_anulacion '
+               'wms_fecha_confirmacion wms_fecha_despacho wms_fecha_preparacion wms_lpns_enviados wms_motivo_anulacion '
+               'wms_nro_preparacion wms_nro_remito wms_nro_seguimiento wms_observaciones_preparacion wms_origen '
+               'wms_peso_total wms_referencia wms_transportadora'),
+        ('la caja de un envío ya hecho', 'wms_nro_caja'),
+        ('las retenidas no se limpian', 'wis_envio_retenido'),
+        (_REMITO, 'printed remito_last_source remito_print_count remito_printed remito_printed_by remito_printed_date'),
+        ('diría que ya se hizo', 'date_done'),
+        ('de un envío ya hecho', 'carrier_price carrier_tracking_ref'),
+        ('entrega de la web: no aplica a estas operaciones', 'estado local tipo'),
+        (_IMPORTACION, 'import_folder_id import_op_status import_session_id is_imported'),
+        ('transferencia de Setu, caja, venta o devolución: si tuviera valor, no se limpia',
+         'ict_internal_transfer_id pos_order_id pos_session_id sale_id website_id return_id')),
+    'stock_move': _columnas(
+        ('lo reservado: se repone sin reserva, como estaba', 'quantity package_level_id'),
+        ('lo que WIS dijo del preparo; en salidas y recepciones va en 0', 'wis_cantidad_original wis_cantidad_anulada'),
+        ('inventario, series y descartes: no aplica a estas líneas', 'is_inventory next_serial next_serial_count '
+                                                                    'scrap_id scrapped'),
+        ('fabricación: no aplica a estas líneas', 'cost_share manual_consumption'),
+        ('fabricación, venta o devolución: si tuviera valor, no se limpia',
+         'bom_line_id byproduct_id consume_unbuild_id created_production_id operation_id order_finished_lot_id '
+         'production_id raw_material_production_id unbuild_id workorder_id sale_line_id origin_returned_move_id'))}
+# Lo pone Odoo en cada registro nuevo: ni se copia ni tiene que quedar vacío.
+PROPIAS = {
+    'stock_picking': _columnas(
+        ('propio de cada una', 'id name write_uid write_date'),
+        ('la calcula Odoo con sus líneas y su tipo', 'state is_locked scheduled_date date_deadline has_deadline_issue '
+         'weight remito_warehouse_id l10n_latam_document_type_id punto_emision_id wis_skip_eremito')),
+    'stock_move': _columnas(
+        ('propio de cada una', 'id picking_id reference write_uid write_date'),
+        ('se pone según el CSV', 'state picked'),
+        ('la calcula Odoo', 'is_done product_qty unit_factor weight delay_alert_date'))}
+# Con valor en una de éstas, la vuelta atrás no la podría reponer: la limpieza no escribe.
+SIN_VALOR = {
+    'stock_picking': 'ict_internal_transfer_id pos_order_id pos_session_id sale_id website_id return_id '
+                     'import_session_id'.split(),
+    'stock_move': 'bom_line_id byproduct_id consume_unbuild_id created_production_id operation_id order_finished_lot_id '
+                  'production_id raw_material_production_id unbuild_id workorder_id sale_line_id '
+                  'origin_returned_move_id'.split()}
+ESTADO_WIS = {'salida': ('no_integrado',), 'recepcion': ('sin_enviar', 'no_integrado')}
+# Relaciones muchos a muchos: qué pasa con cada una al reponer. Otra que tenga datos también frena.
+RELACIONES = {
+    'stock_move_move_rel': 'los vínculos: se reponen con el CSV',
+    'stock_route_move': 'las rutas de la línea: se copian',
+    'purchase_order_stock_picking_rel': 'las compras de la operación: las recalcula Odoo con purchase_line_id',
+    'forum_reposicion_proceso_stock_picking_rel': 'NO se repone: la operación nueva no figura en su proceso de '
+                                                  'reposición, que es sólo para consultar',
+}
 
 
 class Freno(Exception):
@@ -264,6 +358,11 @@ class StockNuevo(Exception):
 
 class Cortado(BaseException):
     """Llegó una señal para terminar (se cerró la sesión, kill)."""
+
+
+def numero(valor):
+    """Con diez cifras: `:g` corta en seis, y lo escrito tiene que alcanzar para volver atrás."""
+    return f'{valor:.10g}'
 
 
 def decir(*partes):
@@ -357,6 +456,7 @@ class Limpieza:
         self.sin_confirmar = False
         self.avisos_ajenos = set()
         self.propios = set()            # lo que crea la vuelta atrás
+        self.canceladas = set()         # recepciones que cancela el plan completo
 
     # ------------------------------------------------ puntos que las pruebas reemplazan
 
@@ -550,6 +650,71 @@ class Limpieza:
                 raise Freno(f'hay {automaticas} reglas de reabastecimiento automáticas activas')
             decir('>> OJO: con reglas automáticas, commit no escribe')
 
+    def sin_clasificar(self):
+        """Columnas de las dos tablas que nadie decidió si se copian al reponer."""
+        return [f'{f["tabla"]}.{f["columna"]}' for f in self._consultar("""
+            SELECT table_name AS tabla, column_name AS columna FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name IN ('stock_move', 'stock_picking')
+             ORDER BY table_name, ordinal_position""")
+                if not any(f['columna'] in lista[f['tabla']] for lista in (COPIAR, NO_COPIAR, PROPIAS))]
+
+    def relaciones(self, moves, pickings):
+        """{tabla muchos a muchos: cuántas filas tiene de estas líneas y operaciones}, de los dos lados."""
+        filas = defaultdict(int)
+        for f in self._consultar("""
+                SELECT c.conrelid::regclass::text AS tabla, quote_ident(a.attname) AS columna,
+                       c.confrelid = 'stock_move'::regclass AS de_linea
+                  FROM pg_constraint c
+                  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+                 WHERE c.contype = 'f' AND c.confrelid IN ('stock_move'::regclass, 'stock_picking'::regclass)
+                   AND (SELECT count(*) FROM pg_attribute x
+                         WHERE x.attrelid = c.conrelid AND x.attnum > 0 AND NOT x.attisdropped) = 2
+                 ORDER BY 1, 2"""):
+            filas[f['tabla']] += self._consultar(
+                f'SELECT count(*) AS n FROM {f["tabla"]} WHERE {f["columna"]} = ANY(%s)',
+                [moves if f['de_linea'] else pickings])[0]['n']
+        return {tabla: n for tabla, n in filas.items() if n}
+
+    def fuera_de_lo_normal(self, filas):
+        """{('operación' o 'línea', id): por qué no se podría crear de nuevo}. Los nombres, para una persona."""
+        raras = {}
+        lineas = {f['id'] for f in filas}
+        for tabla, que, ids in (('stock_move', 'línea', lineas),
+                                ('stock_picking', 'operación', {f['picking_id'] for f in filas})):
+            hay = {f['column_name'] for f in self._consultar("""
+                SELECT column_name FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = %s""", [tabla])}
+            columnas = [c for c in SIN_VALOR[tabla] if c in hay]
+            for f in self._consultar(f"""
+                    SELECT id, {', '.join(columnas)} FROM {tabla}
+                     WHERE id = ANY(%s) AND num_nonnulls({', '.join(columnas)}) > 0""", [sorted(ids)]):
+                raras[que, f['id']] = 'tiene ' + ', '.join(f'{c}={f[c]}' for c in columnas if f[c] is not None)
+        paso = {f['picking_id']: f['paso'] for f in filas}
+        for f in self._consultar('SELECT id, wms_estado FROM stock_picking WHERE id = ANY(%s)', [sorted(paso)]):
+            if f['wms_estado'] not in ESTADO_WIS[paso[f['id']]]:
+                raras['operación', f['id']] = f'está en «{f["wms_estado"]}» de WIS'
+        return raras
+
+    def controlar_vuelta(self, filas):
+        """Nada que la vuelta atrás no pueda reponer. Informe lo muestra; prueba y commit no escriben."""
+        problemas = [f'columnas que no están en ninguna lista: {", ".join(nuevas)}'
+                     for nuevas in [self.sin_clasificar()] if nuevas]
+        tocadas = self.relaciones([f['id'] for f in filas], sorted({f['picking_id'] for f in filas}))
+        otras = [f'{tabla} ({n})' for tabla, n in tocadas.items() if tabla not in RELACIONES]
+        if otras:
+            problemas.append(f'relaciones con datos que no están en la lista: {", ".join(otras)}')
+        nombres = {f['picking_id']: f['operacion'] for f in filas}
+        raras = self.fuera_de_lo_normal(filas)
+        if raras:
+            problemas.append(f'{len(raras)} que no se podrían crear de nuevo: ' + '; '.join(
+                f'{que} {nombres.get(i, i) if que == "operación" else i} {porque}'
+                for (que, i), porque in list(raras.items())[:20]))
+        for tabla, n in tocadas.items():
+            decir(f'   relación {tabla}: {n} filas; {RELACIONES.get(tabla, "SIN DECIDIR")}')
+        decir('   control para poder volver atrás: ' + ('; '.join(problemas) or 'bien'))
+        if problemas and self.modo != 'informe':
+            raise Freno(f'la vuelta atrás no podría reponer todo: {"; ".join(problemas)}')
+
     def controlar_conteos(self, lineas, unidades, a_escribir):
         for nombre, esperado, encontrado in (('líneas', self.esperado_lineas, lineas),
                                              ('unidades', self.esperado_u, unidades)):
@@ -578,15 +743,7 @@ class Limpieza:
                    COALESCE(m.quantity, 0)::float8 AS reservada, m.procure_method,
                    COALESCE(m.propagate_cancel, false) AS propagate_cancel, m.location_id,
                    m.location_dest_id, m.group_id, m.rule_id,
-                   (um.factor / up.factor)::float8 AS factor, um.rounding::float8 AS redondeo,
-                   -- El cron 86 trabaja por operación: toma las que están en «Listo» y tienen un envío
-                   -- hecho, y ahí cancela también las líneas que ya no esperan nada. Queda en «Listo» si
-                   -- conserva algo reservado, que la limpieza nunca toca.
-                   EXISTS (SELECT 1 FROM stock_move h
-                             JOIN stock_move_move_rel hr ON hr.move_dest_id = h.id
-                             JOIN stock_move ho ON ho.id = hr.move_orig_id AND ho.state = 'done'
-                            WHERE h.picking_id = m.picking_id AND h.state NOT IN ('done', 'cancel')
-                              AND h.quantity > 0) AS operacion_con_envio
+                   (um.factor / up.factor)::float8 AS factor, um.rounding::float8 AS redondeo
               FROM stock_move m
               JOIN stock_picking p ON p.id = m.picking_id
               JOIN product_product pp ON pp.id = m.product_id
@@ -695,11 +852,40 @@ class Limpieza:
             quedan = {l['id']: l['queda'] for l in bajan}
             rec['sin_salida'] = rec['estado'] not in ('done', 'cancel') and rec['queda'] > EPS and not any(
                 quedan.get(o['id'], 1) > EPS for o in rec['salidas'] if o['estado'] not in ('done', 'cancel'))
-            if rec['sin_salida']:
-                rec['motivo'] = 'REVISAR recepción que queda sin salida abierta: ' + (
-                    'la cierra el cron 86' if rec['operacion_con_envio'] else 'no la cierra nadie')
             grupos.append({'salidas': bajan, 'recepcion': rec})
+        tildadas = {f['id']: f['picked'] for f in self._consultar(
+            'SELECT id, COALESCE(picked, false) AS picked FROM stock_move WHERE id = ANY(%s)',
+            [[f['id'] for f in self._filas(grupos)]])}
+        for f in self._filas(grupos):
+            f['picked'] = tildadas[f['id']]
+        self.avisar_colgadas(grupos, completo=ids is None)
         return lineas, sorted(grupos, key=lambda g: g['salidas'][0]['id'])
+
+    def avisar_colgadas(self, grupos, completo):
+        """Quién va a cerrar cada recepción que queda viva sin ninguna salida abierta.
+
+        El cron 86 trabaja por operación: toma las que están en «Listo» y tienen un envío hecho, y ahí
+        cierra todas sus líneas. Para eso hacen falta una línea con envío hecho y una con algo reservado,
+        que pueden ser distintas. Las que cancela esta misma limpieza no cuentan.
+        """
+        cancela = {g['recepcion']['id'] for g in grupos if self.accion(g['recepcion']) == 'cancelar'}
+        self.canceladas = cancela if completo else self.canceladas | cancela
+        colgadas = [g['recepcion'] for g in grupos if g['recepcion']['sin_salida']]
+        con_envio, con_reserva = set(), set()
+        for f in self._consultar("""
+                SELECT m.picking_id, m.quantity > 0 AS reserva,
+                       EXISTS (SELECT 1 FROM stock_move_move_rel r JOIN stock_move o ON o.id = r.move_orig_id
+                                WHERE r.move_dest_id = m.id AND o.state = 'done') AS envio
+                  FROM stock_move m
+                 WHERE m.picking_id = ANY(%s) AND m.state NOT IN ('done', 'cancel') AND m.id <> ALL(%s)""",
+                                 [[r['picking_id'] for r in colgadas], sorted(self.canceladas)]) if colgadas else []:
+            if f['envio']:
+                con_envio.add(f['picking_id'])
+            if f['reserva']:
+                con_reserva.add(f['picking_id'])
+        for rec in colgadas:
+            rec['motivo'] = 'REVISAR recepción que queda sin salida abierta: ' + (
+                'la cierra el cron 86' if rec['picking_id'] in con_envio & con_reserva else 'no la cierra nadie')
 
     def compartidos_de_mas(self, lineas):
         """Salidas con preparo compartido que juntas piden más de lo que él puede dar, para la lista.
@@ -772,7 +958,7 @@ class Limpieza:
 
     @staticmethod
     def texto_vinculos(lista):
-        return ' '.join(f'{i}:{estado}:{cantidad:g}' for i, estado, cantidad in lista)
+        return ' '.join(f'{i}:{estado}:{numero(cantidad)}' for i, estado, cantidad in lista)
 
     def filas_csv(self, filas, resultado, tanda='', despues=None, detalle='', transaccion=''):
         salida = []
@@ -787,8 +973,9 @@ class Limpieza:
                 'picking_id_nuevo': d.get('picking_nuevo'), 'operacion': f['operacion'],
                 'tipo_id': f['tipo_id'], 'estado_operacion_antes': f['estado_op'],
                 'producto_id': f['product_id'], 'producto_codigo': f['codigo'], 'uom_id': f['uom_id'],
-                'cantidad_antes': f'{f["pedida"]:g}', 'cantidad_despues': f'{f["queda"]:g}',
-                'reservada_antes': f'{f["reservada"]:g}', 'unidades_que_bajan': f'{f["baja_b"]:g}',
+                'cantidad_antes': numero(f['pedida']), 'cantidad_despues': numero(f['queda']),
+                'reservada_antes': numero(f['reservada']), 'picked_antes': f.get('picked'),
+                'unidades_que_bajan': numero(f['baja_b']),
                 'estado_antes': f['estado'], 'estado_despues': d.get('estado'),
                 'ubicacion_origen_id': f['location_id'], 'ubicacion_destino_id': f['location_dest_id'],
                 'grupo_id': f['group_id'], 'regla_id': f['rule_id'], 'metodo_antes': f['procure_method'],
@@ -1291,6 +1478,7 @@ class Limpieza:
                      'nuevas_de_menos': (len(nuevas), sum(nuevas)),
                      'contadas': (contadas, contadas_u)}
 
+        self.controlar_vuelta(self._filas(grupos))
         if self.modo == 'commit':
             self.controlar_conteos(contadas, contadas_u, unidades)
         planes = self.abrir_csv(salida, 'plan')

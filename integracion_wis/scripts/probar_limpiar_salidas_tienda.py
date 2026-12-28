@@ -13,8 +13,14 @@ PASO (uno, o varios separados por comas):
     volumen    una tienda de unas 2.900 líneas y otra más chica, generadas con las rutas reales
     cortes     Ctrl-C, señales y disco lleno, antes y después de guardar: el CSV contra la base
     vuelta     ida y vuelta de una tienda, frenos y cambios de otra persona en el medio
+    medio      la vuelta con el cron 86, una recepción a mano o varias limpiezas en el medio, y con la
+               operación original abierta, cancelada o hecha, cargada de datos fiscales y de WIS
     muestra    carga la muestra real de CARPETA_MUESTRA, compara id por id con lo esperado, y hace
-               la ida y vuelta completa. PROPAGA=si la corre con propagate_cancel en verdadero
+               la ida y vuelta completa. PROPAGA=si la corre con propagate_cancel en verdadero.
+               MEDIO=tres hace la limpieza en tres corridas; MEDIO=cron corre el cron 86 antes de volver
+
+Deja en CARPETA/conteos.csv una fila por cada limpieza guardada y por cada vuelta: guardado, repuesto y no
+repuesto, con los motivos.
 
 Las anulaciones de WIS entran por `wis.notificacion`, el mismo camino de producción. La hora de
 commit se simula en la clase, sin tocar la de la máquina.
@@ -23,6 +29,7 @@ import contextlib
 import csv
 import errno
 import glob
+import io
 import json
 import os
 import random
@@ -116,6 +123,16 @@ if 'morir' not in os.environ['PASO'] and len(PRODUCTOS) < NECESARIOS.get(os.envi
     su.flush_all()
     cr.commit()
     PRODUCTOS += nuevos_.ids
+if 'morir' not in os.environ['PASO']:           # lo que dejó abierto otra corrida de estas pruebas
+    cr.execute('''
+        WITH m AS (UPDATE stock_move SET state = 'cancel', quantity = 0
+                    WHERE name = 'armado 3911' AND state NOT IN ('done', 'cancel') RETURNING id, picking_id),
+             l AS (DELETE FROM stock_move_line WHERE move_id IN (SELECT id FROM m))
+        UPDATE stock_picking p SET state = 'cancel' FROM m WHERE p.id = m.picking_id AND p.state NOT IN ('done', 'cancel')
+           AND NOT EXISTS (SELECT 1 FROM stock_move x WHERE x.picking_id = p.id AND x.name <> 'armado 3911'
+                              AND x.state NOT IN ('done', 'cancel'))''')
+    cr.commit()
+    su.invalidate_all(flush=False)
 _siguiente = iter(PRODUCTOS)
 
 
@@ -156,6 +173,9 @@ def hacer(move, cantidad):
 
 def fechar(moves, fecha):
     su.flush_all()
+    # Como en producción: la salida, con el código de su preparo y sin integrar; la recepción, sin enviar.
+    cr.execute("""UPDATE stock_picking SET wms_estado = 'no_integrado', codigo_unico = COALESCE(codigo_unico, 'W-P-' || id)
+                   WHERE id = ANY(%s) AND picking_type_id IN (2, 313)""", [moves.picking_id.ids])
     cr.execute('UPDATE stock_move SET create_date = %s WHERE id = ANY(%s)', [fecha, moves.ids])
     cr.execute('UPDATE stock_picking SET create_date = %s WHERE id = ANY(%s)', [fecha, moves.picking_id.ids])
     su.invalidate_all()
@@ -217,9 +237,9 @@ def correr(modo, salida, al_llegar=None, hora=None, clase=None, **extra):
     parametros = {'MODO': modo, 'SUCURSAL': str(salida), 'CARPETA': carpeta}
     if modo == 'commit' and clase:
         informe, freno = correr('informe', salida, clase=clase, RESULTADO=extra.get('RESULTADO'))
-        plan = {'n': 0, 'u': 0} if freno else informe.plan
+        plan = {'n': 0, 'u': 0, 'no': (0, 0)} if freno else informe.plan
         parametros.update(LIMITE_U=str(plan['u'] or 1), ESPERADO_LINEAS=str(plan['n']), ESPERADO_U=str(plan['u']),
-                          MARGEN_PCT='0', CONFIRMAR=f'VOLVER-{salida}')
+                          MARGEN_PCT='0', CONFIRMAR=f'VOLVER-{salida}', ACEPTAR_SIN_REPONER=str(plan['no'][0]))
     elif modo == 'commit':
         parametros.update(LIMITE_U='1000000', ESPERADO_LINEAS='0', ESPERADO_U='0', MARGEN_PCT='0')
         if 'ESPERADO_LINEAS' not in extra:
@@ -232,13 +252,61 @@ def correr(modo, salida, al_llegar=None, hora=None, clase=None, **extra):
             parametros.pop(k, None)
     corrida, freno = (clase or Corrida)(env, parametros), None  # noqa: F821
     consultas = cr.sql_log_count
-    corrida.al_llegar, corrida.hora = al_llegar, hora or corrida.hora
+    corrida.al_llegar, corrida.hora, corrida.falta, corrida.codigo = al_llegar, hora or corrida.hora, '', 0
     try:
         corrida.correr()
     except (Freno, FrenoVuelta) as error:
         freno, corrida.codigo = str(error), error.codigo
+        if error.codigo == 4:               # terminó bien, y avisa que algo quedó sin reponer
+            freno, corrida.falta = None, freno
     corrida.carpeta_csv, corrida.consultas = carpeta, cr.sql_log_count - consultas
+    if modo == 'commit' and not clase and corrida.guardadas[0]:
+        todo_se_repone(corrida, salida)
+    if modo == 'commit' and hasattr(corrida, 'plan'):
+        anotar_conteos(corrida, salida, bool(clase), freno)
     return corrida, freno
+
+
+def anotar_conteos(corrida, salida, vuelta, freno):
+    """Una fila por corrida, para repasar que las cuentas cierran."""
+    ruta, plan = os.path.join(CARPETA, 'conteos.csv'), corrida.plan
+    nueva = not os.path.exists(ruta)
+    with open(ruta, 'a', encoding='utf-8', newline='') as archivo:
+        escribir = csv.writer(archivo).writerow
+        if nueva:
+            escribir(['cuándo', 'base', 'paso', 'salida', 'qué', 'corrida', 'de la limpieza', 'guardado por la limpieza (líneas)',
+                      'guardado (u.)', 'repuesto ahora', 'repuesto (u.)', 'ya estaba', 'no se puede', 'no se puede (u.)',
+                      'cierra', 'motivos', 'freno', 'cortado o salteado'])
+        momento = [time.strftime('%d/%m %H:%M:%S'), base, ETIQUETA or os.environ['PASO'], salida]
+        if vuelta:
+            fila = plan['guardado'], (corrida.guardadas[0], round(corrida.guardadas[1], 4)), plan['ya'], plan['no']
+            falta = plan['n'] - corrida.guardadas[0]        # frenó, se cortó o cambió mientras corría
+            cierra = fila[0][0] == fila[1][0] + fila[2][0] + fila[3][0] + falta
+            escribir(momento + ['vuelta', corrida.corrida, corrida.origen, *fila[0], *fila[1], fila[2][0], *fila[3],
+                                'sí' if cierra else 'NO', json.dumps(plan['motivos'], ensure_ascii=False),
+                                freno or ' '.join(corrida.resumen), falta])
+        else:
+            escribir(momento + ['limpieza', corrida.corrida, '', corrida.guardadas[0], round(corrida.guardadas[1], 4)]
+                     + [''] * 7 + [freno or ''])
+
+
+REPONIBLES = [0, 0]
+ETIQUETA = os.environ.get('ETIQUETA') or ''
+
+
+def todo_se_repone(limpieza, salida):
+    """Después de CADA limpieza guardada: el informe de la vuelta tiene que poder reponer el 100 %."""
+    carpeta = os.path.join(limpieza.carpeta_csv, 'se_repone')
+    os.makedirs(carpeta)
+    corrida = CorridaVuelta(env, {'SUCURSAL': str(salida), 'CARPETA': carpeta,  # noqa: F821
+                                  'RESULTADO': ruta_resultado(limpieza)})
+    with contextlib.redirect_stdout(io.StringIO()):
+        corrida.correr()
+    REPONIBLES[0] += 1
+    REPONIBLES[1] += limpieza.guardadas[0]
+    if (corrida.plan['n'], round(corrida.plan['u'], 4)) != (limpieza.guardadas[0], round(limpieza.guardadas[1], 4)):
+        anotar(False, f'la limpieza guardó {limpieza.guardadas} y la vuelta sólo puede reponer {corrida.plan["n"]} líneas: '
+               f'{[(g["clave"], p) for g, p in corrida.plan["quedan"]][:3]}')
 
 
 def conteo_por_motivo(salida):
@@ -495,6 +563,16 @@ def armar_casos(t, propaga):
             anular(pick.picking_id, {prod: baja})
         caso(f'6 salida nueva con preparo nuevo que pide {baja} menos', {out: 10, rec: 10, pick: 10 - baja},
              'pedido nuevo')
+
+    # Salida vieja con la recepción creada después del corte, como las de la regularización del 25/12
+    for baja in (0, 6):
+        prod = producto()
+        out, rec = salida(prod, 10)
+        if baja:
+            anular(preparo(prod, 10, out).picking_id, {prod: baja})
+        fechar(rec, NUEVA)
+        caso(f'6 salida vieja, recepción posterior al corte{", recorte" if baja else ""}',
+             {out: 4, rec: 4} if baja else {out: 'cancel', rec: 'cancel'}, 'recorte' if baja else 'sin origen vivo')
 
     # 7. Recepción con dos salidas
     def dos_salidas(pide, enviar_segunda=False):
@@ -811,6 +889,53 @@ def probar_recepciones_vivas(t):
             cr.commit()
 
 
+def probar_cron_por_operacion(t):
+    """Caso de QA: la línea con envío hecho y la que tiene algo reservado son distintas."""
+    for propaga in (False, True):
+        for nombre, reserva_b, a_se_cancela in (('A con envío, B con 2 reservadas', 2, False),
+                                                ('A con envío, nada reservado', 0, False),
+                                                ('A con envío ya recibido, que la limpieza cancela; B con 2 reservadas', 2, True)):
+            op, prod_a, prod_b = operacion(t.tipo_recepcion, t.transito, t.existencias), producto(), producto()
+            a, b = linea(op, prod_a, 3), linea(op, prod_b, 10)
+            envio = linea(operacion(2, t.salida, t.transito), prod_a, 3, [a], propaga)
+            sale_b = linea(operacion(2, t.salida, t.transito), prod_b, 6, [b], propaga)
+            hacer(envio, 3)
+            a._do_unreserve()
+            todos = a | b | envio | sale_b
+            if a_se_cancela:
+                ya = linea(operacion(t.tipo_recepcion, t.transito, t.existencias), prod_a, 3)
+                ya.write({'move_orig_ids': [(4, envio.id)]})
+                hacer(ya, 3)
+                sale_a = linea(operacion(2, t.salida, t.transito), prod_a, 3, [a], propaga)
+                todos |= ya | sale_a
+            if reserva_b:
+                stock(prod_b, t.transito, reserva_b)
+                b.write({'move_line_ids': [(0, 0, {
+                    'product_id': prod_b.id, 'product_uom_id': 1, 'quantity': reserva_b, 'picking_id': op.id,
+                    'location_id': t.transito, 'location_dest_id': t.existencias})]})
+            su.flush_all()
+            envio.write({'date': datetime.now() - timedelta(days=15)})
+            fechar(todos, VIEJA)
+            cr.commit()
+            corrida, freno = correr('commit', t.salida)
+            motivo = {int(f['move_id']): f['motivo'] for f in leer_csv(corrida, 'revisar')}.get(b.id, '')
+            su.invalidate_all()
+            listo, limpia = op.state, (estado(a), estado(b))
+            _e, hechos = Picking._forum_autoconfirmar_recepciones(almacen_ids=op.picking_type_id.warehouse_id.ids,
+                                                                  confirmar=False)
+            la_toma = any(h['recepcion'] == op.name and h['estado'] != 'error' for h in hechos)
+            su.invalidate_all()
+            cierra = reserva_b > 0 and not a_se_cancela
+            anotar(not freno and motivo.endswith('la cierra el cron 86' if cierra else 'no la cierra nadie')
+                   and la_toma == cierra and (op.state == 'done') == cierra,
+                   f'cron 86 real por operación, {nombre} ({"propagate" if propaga else "sin propagate"}): quedó {listo}, '
+                   f'{limpia}; {"la toma y la cierra" if la_toma else "no la toma"}. {motivo[-22:]}')
+            cr.rollback()
+            su.invalidate_all(flush=False)
+            op.action_cancel()
+            cr.commit()
+
+
 def paso_casos():
     t = Tienda(int(os.environ.get('SUCURSAL') or 456))
     print(f'== Casos en {t.salida}')
@@ -856,6 +981,7 @@ def paso_casos():
     anotar(informe.plan['nuevas_de_menos'] == contados and not any('pedido nuevo' in m for m in en_lista.values()),
            f'salidas nuevas con preparo nuevo que pide de menos: sólo contadas {informe.plan["nuevas_de_menos"]}')
     probar_recepciones_vivas(t)
+    probar_cron_por_operacion(t)
     anotar(foto(ajenos) == ajenos_antes, '9 web, mayorista, guardado del 313 y otra tienda quedan igual')
     despues = huella()
     segunda, freno = correr('commit', t.salida)
@@ -1764,20 +1890,45 @@ def estructura(t, movimientos=None, operaciones=None):
     return todo
 
 
-def volver_y_comparar(t, limpieza, antes, conteo, primera):
-    """Informe, prueba y commit de la vuelta, repetición, y una limpieza nueva."""
-    ruta, limpia = ruta_resultado(limpieza), huella()
-    for modo in ('informe', 'prueba'):
-        corrida, freno = correr(modo, t.salida, clase=CorridaVuelta, RESULTADO=ruta)
-        anotar(not freno and huella() == limpia, f'vuelta, {modo} no deja ningún cambio {freno or ""}')
-    vuelta, freno = correr('commit', t.salida, clase=CorridaVuelta, RESULTADO=ruta)
-    anotar(not freno and vuelta.guardadas[0] == limpieza.guardadas[0] and not vuelta.resumen,
-           f'vuelta, commit repone las {vuelta.guardadas[0]} líneas, {vuelta.guardadas[1]:g} u., '
-           f'en {getattr(vuelta, "segundos", 0):.1f} s {freno or ""}')
-    filas = leer_csv(vuelta, 'resultado')
-    movimientos = {int(f['move_id_nuevo']): int(f['move_id']) for f in filas if f['move_id_nuevo']}
-    operaciones = {int(f['picking_id_nuevo']): int(f['picking_id']) for f in filas if f['move_id_nuevo']}
-    ahora = estructura(t, movimientos, operaciones)
+def reemplazos(vueltas):
+    """Lo repuesto llevado a los números de antes: ({línea: original}, {operación: original})."""
+    movimientos, operaciones = {}, {}
+    for vuelta in vueltas:
+        for f in leer_csv(vuelta, 'resultado'):
+            if f['move_id_nuevo']:
+                viejo, op = int(f['move_id']), int(f['picking_id'])
+                movimientos[int(f['move_id_nuevo'])] = movimientos.get(viejo, viejo)
+                operaciones[int(f['picking_id_nuevo'])] = operaciones.get(op, op)
+    return movimientos, {n: v for n, v in operaciones.items() if n != v}
+
+
+def volver_y_comparar(t, limpiezas, antes, conteo, primera):
+    """Informe, prueba y commit de cada vuelta, repetición, y una limpieza nueva."""
+    vueltas = []
+    for limpieza in limpiezas:
+        ruta, limpia = ruta_resultado(limpieza), huella()
+        for modo in ('informe', 'prueba'):
+            corrida, freno = correr(modo, t.salida, clase=CorridaVuelta, RESULTADO=ruta)
+            anotar(not freno and huella() == limpia, f'vuelta, {modo} no deja ningún cambio {freno or ""}')
+        vuelta, freno = correr('commit', t.salida, clase=CorridaVuelta, RESULTADO=ruta)
+        vueltas.append(vuelta)
+        anotar(not freno and not vuelta.falta and vuelta.guardadas[0] == limpieza.guardadas[0] and not vuelta.resumen,
+               f'vuelta, commit repone las {vuelta.guardadas[0]} líneas, {vuelta.guardadas[1]:g} u., '
+               f'en {getattr(vuelta, "segundos", 0):.1f} s {freno or vuelta.falta}')
+    movimientos, operaciones = reemplazos(vueltas)
+    ahora, sin_copiar = estructura(t, movimientos, operaciones), defaultdict(int)
+    ops_nuevas = set(operaciones.values())
+    for i in set(movimientos.values()) & antes.keys() & ahora.keys():
+        # En lo creado, sólo puede diferir lo que está en la lista de lo que no se copia, y se dice cuánto.
+        for tabla, prefijo in (('stock_move', 'linea'), ('stock_picking', 'operacion')):
+            if tabla == 'stock_move' or antes[i]['operacion'] in ops_nuevas:
+                for c in ns['NO_COPIAR'][tabla]:
+                    valores = antes[i].get(f'{prefijo}.{c}'), ahora[i].get(f'{prefijo}.{c}')
+                    if valores[0] != valores[1]:
+                        sin_copiar[f'{prefijo}.{c}'] += 1
+                        ahora[i][f'{prefijo}.{c}'] = valores[0]
+    if sin_copiar:
+        print(f'      no se copiaron, como dice la lista: {dict(sin_copiar)}')
     distintas = [i for i in antes.keys() | ahora.keys() if antes.get(i) != ahora.get(i)]
     campos = len(next(iter(antes.values()), ()))
     anotar(not distintas, f'vuelta: los {len(antes)} movimientos abiertos quedan iguales en los {campos} campos de la '
@@ -1794,8 +1945,10 @@ def volver_y_comparar(t, limpieza, antes, conteo, primera):
         print(f'      {i}:', [(k, a.get(k), b.get(k)) for k in a.keys() | b.keys() if a.get(k) != b.get(k)][:8])
     anotar(conteo_por_motivo(t.salida) == conteo, 'vuelta: el conteo por motivo vuelve a dar lo mismo')
     repuesta = huella()
-    otra, freno = correr('commit', t.salida, clase=CorridaVuelta, RESULTADO=ruta)
-    anotar(not freno and not otra.guardadas[0] and huella() == repuesta, f'vuelta repetida: no repone nada {freno or ""}')
+    for limpieza in limpiezas:
+        otra, freno = correr('commit', t.salida, clase=CorridaVuelta, RESULTADO=ruta_resultado(limpieza))
+        anotar(not freno and not otra.falta and not otra.guardadas[0] and huella() == repuesta,
+               f'vuelta repetida: no repone nada {freno or otra.falta}')
     nueva, freno = correr('commit', t.salida)
     viejas = {(str(movimientos.get(int(i), int(i))),) + resto for i, *resto in
               [(d[0], *d[1:]) for d in decisiones(nueva)] for resto in [tuple(resto)]}
@@ -1807,7 +1960,7 @@ def ida_y_vuelta(t):
     antes, conteo = estructura(t), conteo_por_motivo(t.salida)
     limpieza, freno = correr('commit', t.salida)
     anotar(not freno and limpieza.guardadas[0] > 0, f'limpieza: {limpieza.guardadas[0]} líneas {freno or ""}')
-    return volver_y_comparar(t, limpieza, antes, conteo, decisiones(limpieza))
+    return volver_y_comparar(t, [limpieza], antes, conteo, decisiones(limpieza))
 
 
 def paso_vuelta():
@@ -1855,7 +2008,7 @@ def paso_vuelta():
     como_otro_usuario(lambda e: e['stock.move'].browse(borrada).unlink())
     vuelta, freno = correr('commit', t.salida, clase=CorridaVuelta, RESULTADO=ruta_resultado(nueva_limpieza))
     porque = {int(f['move_id']): f['detalle'] for f in leer_csv(vuelta, 'plan') if f['resultado'] == 'no se repone'}
-    anotar(not freno and f'el movimiento {borrada} ya no existe' in porque.get(borrada, '')
+    anotar(not freno and f'ya no existe: movimiento {borrada}' in porque.get(borrada, '')
            and 0 < vuelta.guardadas[0] < nueva_limpieza.guardadas[0],
            f'la línea cancelada ya no está: esa cadena no se repone y se informa; repone {vuelta.guardadas[0]} '
            f'de {nueva_limpieza.guardadas[0]} {freno or ""}')
@@ -1988,22 +2141,30 @@ def paso_vuelta():
                           ('le cambiaron el preparo', recortadas[2]), ('una de sus dos salidas', dobles),
                           ('el cron 86 ya confirmó la recepción', salida_viva)):
         cadena = moves | moves.move_dest_ids
-        anotar(all('cambió desde la limpieza' in porque.get(m.id, '') and m.id not in hecho for m in cadena)
+        anotar(all(porque.get(m.id) and m.id not in hecho for m in cadena)
                and not su['ir.model.data'].search_count([
                    ('module', '=', '__vuelta_3911__'), ('name', 'like', f'%\\_{moves[0].id}')]),
                f'cambió en el medio, {nombre}: se saltea la cadena entera. {porque.get(moves[0].id)}')
-    anotar(hecho.get(outs[0].id, '').startswith('salteado: cambió desde'),
+    anotar(hecho.get(outs[0].id, '').startswith('salteado: cambió el método'),
            f'cambió mientras corría la vuelta: {hecho.get(outs[0].id)}')
     anotar(not freno and vuelta.guardadas[0] == 2, f'y repone las {vuelta.guardadas[0]} que no cambiaron {freno or ""}')
 
-    # Una salida nueva no puede volverse vieja por este camino
-    out = simples(t, 1)
-    limpieza, _f = correr('commit', t.salida)
-    otra_sesion('UPDATE stock_move SET create_date = %s WHERE id = %s', [NUEVA, out.id])
-    vuelta, freno = correr('commit', t.salida, clase=CorridaVuelta, RESULTADO=ruta_resultado(limpieza))
-    motivos = {f['detalle'] for f in leer_csv(vuelta, 'plan')}
-    anotar(vuelta.guardadas[0] == 0 or f'{out.id} es de una salida nueva' in ' '.join(motivos),
-           f'la original es nueva: no se repone ({[m for m in motivos if "nueva" in m]})')
+    # Una salida nueva no puede volverse vieja por este camino. La limpieza nunca toca una: se le cambia la
+    # fecha a la original después de limpiar, a la línea o a su operación.
+    for tabla in ('stock_move', 'stock_picking'):
+        nueva, vieja = simples(t, 2)
+        limpieza, _f = correr('commit', t.salida)
+        otra_sesion(f'UPDATE {tabla} SET create_date = %s WHERE id = %s',
+                    [NUEVA, nueva.id if tabla == 'stock_move' else nueva.picking_id.id])
+        vuelta, freno = correr('commit', t.salida, clase=CorridaVuelta, RESULTADO=ruta_resultado(limpieza))
+        porque = {int(f['move_id']): f['detalle'] for f in leer_csv(vuelta, 'plan') if f['resultado'] == 'no se repone'}
+        marcas = su['ir.model.data'].search_count([('module', '=', '__vuelta_3911__'), ('name', '=', f'{vuelta.origen}_{nueva.id}')])
+        anotar(not freno and vuelta.codigo == 4 and porque.get(nueva.id) == f'la salida es nueva: movimiento {nueva.id}'
+               and vieja.id not in porque and vuelta.plan['no'][0] == 1 and vuelta.guardadas[0] == limpieza.guardadas[0] - 1
+               and not marcas,
+               f'la original es nueva por {tabla}: no se repone, está en la lista y termina con código '
+               f'{getattr(vuelta, "codigo", 0)}. {porque.get(nueva.id)}')
+    out = vieja
 
     # Sólo lectura
     corrida = CorridaVuelta(env, {'SUCURSAL': str(t.salida), 'RESULTADO': ruta, 'CARPETA': CARPETA})  # noqa: F821
@@ -2018,6 +2179,471 @@ def paso_vuelta():
     corrida.sacar_solo_lectura()
 
 
+# ---------------------------------------------------------------- PASO=medio
+
+def correr_cron(t, dias=None):
+    """El cron 86 de verdad, con su propio entorno, sobre la tienda. Devuelve lo que hizo."""
+    su.flush_all()
+    cr.commit()
+    almacen = su['stock.picking.type'].browse(t.tipo_recepcion).warehouse_id
+    _estado, hechos = env(user=1)['stock.picking']._forum_autoconfirmar_recepciones(  # noqa: F821
+        almacen_ids=almacen.ids, dias=dias)
+    cr.commit()
+    su.invalidate_all()
+    errores = [h for h in hechos if h['estado'] == 'error']
+    if errores:
+        print('      cron 86, errores:', errores[:2])
+    return hechos
+
+
+def volver(t, limpieza, **extra):
+    return correr('commit', t.salida, clase=CorridaVuelta, RESULTADO=ruta_resultado(limpieza), **extra)
+
+
+def comparar_repuestas(t, titulo, antes, limpiezas, vueltas):
+    """Con la base cambiada en el medio: cada línea repuesta tiene que estar como antes de la limpieza."""
+    movimientos, operaciones = reemplazos(vueltas)
+    ahora = estructura(t, movimientos, operaciones)
+    repuestas = {int(f['move_id']) for v in vueltas for f in leer_csv(v, 'resultado') if f['resultado'] == 'guardado'}
+    repuestas = {movimientos.get(i, i) for i in repuestas}
+    abiertas = {i for i in repuestas if i in antes}
+    fuera = [f'linea.{c}' for c in ns['NO_COPIAR']['stock_move'] if c != 'picked'] + ['linea.weight']
+    # Entre los estados abiertos no se distingue: el cron, al pasar una línea a un saldo, la confirma de nuevo.
+    for lineas in (antes, ahora):
+        for f in lineas.values():
+            f['linea.state'] = vns['clase'](f['linea.state'])
+    distintas = [(i, k, antes[i][k], ahora.get(i, {}).get(k)) for i in sorted(abiertas) for k in antes[i]
+                 if (k.startswith('linea.') or k in ('origenes', 'destinos')) and k not in fuera
+                 and antes[i][k] != ahora.get(i, {}).get(k)]
+    cr.execute("""SELECT count(*) FROM stock_move m JOIN stock_picking p ON p.id = m.picking_id
+                   WHERE m.state NOT IN ('done', 'cancel') AND p.state IN ('done', 'cancel')
+                     AND (m.location_id = %s OR m.location_id = %s)""", [t.salida, t.transito])
+    colgadas = cr.fetchone()[0]
+    cr.execute("""SELECT count(*), count(DISTINCT split_part(name, '_', 2)) FROM ir_model_data
+                   WHERE module = '__vuelta_3911__' AND model = 'stock.picking' AND split_part(name, '_', 2) = ANY(%s)""",
+               [[str(f['picking_id']) for c in limpiezas for f in leer_csv(c, 'resultado')]])
+    copias, originales = cr.fetchone()
+    cr.rollback()
+    anotar(not distintas and not colgadas and copias == originales,
+           f'{titulo}: {len(abiertas)} líneas repuestas iguales a antes, {colgadas} abiertas en una operación cerrada, '
+           f'{copias} operaciones nuevas para {originales} originales')
+    for d in distintas[:6]:
+        print('      ', d)
+    return repuestas
+
+
+def armar_clases(t, propaga, juntas=False):
+    """Una recepción con una línea de cada clase, y las salidas que la alimentan. {clase: (recepción, salida a limpiar)}."""
+    op = operacion(t.tipo_recepcion, t.transito, t.existencias)
+    una = operacion(2, t.salida, t.transito) if juntas else None
+    todos, hechas, clases = Move, Move, {}
+
+    def salida(rec, cantidad):
+        nonlocal todos
+        move = linea(una or operacion(2, t.salida, t.transito), rec.product_id, cantidad, [rec], propaga)
+        todos |= move
+        return move
+
+    def enviada(rec, cantidad):
+        nonlocal todos, hechas
+        move = linea(operacion(2, t.salida, t.transito), rec.product_id, cantidad, [rec], propaga)
+        hacer(move, cantidad)
+        hechas |= move
+        todos |= move
+
+    def con_preparo(rec, cantidad):
+        nonlocal todos
+        move = salida(rec, cantidad)
+        pick = linea(operacion(3, EXISTENCIAS, t.salida), rec.product_id, cantidad, [move])
+        en_wis(pick.picking_id)
+        todos |= pick
+    for nombre, pide, limpia, hecha, abierta, soltar in (
+            ('A', 10, 10, 0, 0, False), ('B1', 10, 6, 0, 4, False), ('B2', 10, 6, 2, 0, True),
+            ('B3', 8, 6, 2, 0, False), ('B4', 10, 3, 2, 5, False), ('B5', 10, 6, 2, 0, False),
+            ('enviada', 3, 0, 3, 0, False)):
+        rec = linea(op, producto(), pide)
+        todos |= rec
+        if hecha:
+            enviada(rec, hecha)
+        if abierta:
+            con_preparo(rec, abierta)
+        if soltar:
+            rec._do_unreserve()
+        clases[nombre] = rec, limpia and salida(rec, limpia)
+    su.flush_all()
+    hechas.write({'date': datetime.now() - timedelta(days=15)})
+    fechar(todos, VIEJA)
+    op.move_ids.write({'procure_method': 'make_to_order'})
+    su.flush_all()
+    cr.commit()
+    return op, clases
+
+
+def cargar_datos(picking):
+    """Llena en la original todo lo que no se copia, como si ya hubiera salido, facturado e impreso."""
+    valores = {}
+    for c in ns['NO_COPIAR']['stock_picking']:
+        campo = Picking._fields.get(c)
+        if not campo or not campo.column_type or c in ns['SIN_VALOR']['stock_picking'] or c == 'wis_envio_retenido':
+            continue
+        if campo.type == 'many2one':
+            cr.execute(f'SELECT min(id) FROM {su[campo.comodel_name]._table}')
+            valores[c] = cr.fetchone()[0]
+        else:
+            valores[c] = {'boolean': True, 'integer': 7, 'float': 7.5, 'datetime': NUEVA, 'date': NUEVA[:10]}.get(
+                campo.type, 'dato de la original'[:getattr(campo, 'size', None) or 99])
+    valores = {c: v for c, v in valores.items() if v is not None}
+    su.flush_all()
+    cr.execute(f"""UPDATE stock_picking SET {', '.join(f'"{c}" = %s' for c in valores)} WHERE id = ANY(%s)""",
+               list(valores.values()) + [picking.ids])
+    cr.commit()
+    su.invalidate_all()
+    return list(valores)
+
+
+def probar_cron_en_medio(t, propaga, como):
+    """Limpiar, que la tienda o el cron reciban, y volver. `como`: cron | mano."""
+    que = f'{"cron 86" if como == "cron" else "recepción a mano"} en el medio ({"propagate" if propaga else "sin propagate"})'
+    op, clases = armar_clases(t, propaga)
+    antes = estructura(t)
+    limpieza, freno = correr('commit', t.salida)
+    anotar(not freno and limpieza.guardadas[0] == 6, f'{que}: limpieza de 6 líneas {freno or ""}')
+    if como == 'cron':
+        correr_cron(t)
+    else:
+        for m in op.move_ids:
+            m.picked = m.quantity > 0
+        op.with_context(skip_sms=True, skip_backorder=True).button_validate()
+        cr.commit()
+        su.invalidate_all()
+    print(f'      {op.name} quedó en {op.state}; ' + ', '.join(
+        f'{n}: {r.state} {r.product_uom_qty:g} en {r.picking_id.state}' for n, (r, _s) in clases.items()))
+    cargadas = cargar_datos(op) if op.state == 'done' else []
+    repone = {'A', 'B1'}        # a mano, Odoo le reserva a B2 en el saldo lo que no se recibió: ya cambió
+    foto_ = huella()
+    _v, freno = volver(t, limpieza, ACEPTAR_SIN_REPONER=None)
+    anotar(f'hay {6 - len(repone)} líneas guardadas que no se pueden reponer' in (freno or '') and huella() == foto_,
+           f'{que}: sin ACEPTAR_SIN_REPONER no empieza: {freno}')
+    vuelta, freno = volver(t, limpieza)
+    porque = {int(f['move_id']): f['detalle'] for f in leer_csv(vuelta, 'plan') if f['resultado'] == 'no se repone'}
+    anotar(not freno and vuelta.codigo == 4 and vuelta.guardadas[0] == len(repone)
+           and {n for n, (r, s) in clases.items() if s and r.id not in porque} == repone,
+           f'{que}: repone {sorted(repone)}, y termina con código {getattr(vuelta, "codigo", 0)}: {vuelta.falta}')
+    for n, (r, s) in clases.items():
+        if s and n not in repone:
+            print(f'      {n}: {porque.get(r.id)}')
+    comparar_repuestas(t, que, antes, [limpieza], [vuelta])
+    movimientos, operaciones = reemplazos([vuelta])
+    nueva = Picking.browse(next((n for n, v in operaciones.items() if v == op.id), 0))
+    rec = Move.browse(next((n for n, v in movimientos.items() if v == clases['A'][0].id), 0))
+    saldos = op.backorder_ids
+    anotar(rec.picking_id.id != op.id and rec.picking_id.backorder_id == op and rec.picking_id == nueva
+           and rec.picking_id in saldos and not rec.picking_id.date_done,
+           f'{que}: lo cancelado vuelve a {nueva.name}, saldo de {op.name}, que está en {op.state}')
+    sucias = [c for c in cargadas if nueva[c] and nueva[c] == op[c] and c != 'active_document']       # por defecto, sí
+    anotar(not sucias, f'{que}: de los {len(cargadas)} datos fiscales, de WIS y de remito de la original no llevó {sucias or "ninguno"}')
+    como_estan = lambda: {i: (vns['clase'](Move.browse(i).state), Move.browse(i).product_uom_qty) for i in movimientos}
+    vivas = como_estan()
+    correr_cron(t, dias=0)
+    anotar(vivas == como_estan(),
+           f'{que}: el cron 86 de la noche siguiente no recibe ni cancela lo repuesto')
+    otra, freno = volver(t, limpieza)
+    anotar(not freno and not otra.guardadas[0], f'{que}: repetir la vuelta no repone nada')
+    limpiar_tienda(t)
+
+
+def limpiar_tienda(t):
+    """Cierra todo lo armado, para que el caso siguiente empiece de cero."""
+    cr.rollback()
+    cr.execute("""UPDATE stock_move SET state = 'cancel', quantity = 0 WHERE state NOT IN ('done', 'cancel') AND product_id = ANY(%s)
+                   RETURNING picking_id""", [PRODUCTOS])
+    cr.execute("""DELETE FROM stock_move_line l USING stock_move m WHERE m.id = l.move_id AND m.state = 'cancel'""")
+    cr.execute("""UPDATE stock_picking p SET state = 'cancel' WHERE state NOT IN ('done', 'cancel') AND EXISTS (
+                    SELECT 1 FROM stock_move m WHERE m.picking_id = p.id AND m.product_id = ANY(%s))
+                    AND NOT EXISTS (SELECT 1 FROM stock_move m WHERE m.picking_id = p.id AND m.state NOT IN ('done', 'cancel'))""",
+               [PRODUCTOS])
+    cr.execute("UPDATE stock_quant SET reserved_quantity = 0 WHERE product_id = ANY(%s) AND location_id = %s",
+               [PRODUCTOS, t.transito])
+    cr.commit()
+    su.invalidate_all()
+
+
+def una_operacion(t, n=6):
+    """`n` líneas de una sola recepción y una sola salida, sin origen vivo: todas se cancelan."""
+    op, sale = operacion(t.tipo_recepcion, t.transito, t.existencias), operacion(2, t.salida, t.transito)
+    moves = Move
+    for _i in range(n):
+        rec = linea(op, producto(), 10)
+        moves |= rec | linea(sale, rec.product_id, 10, [rec])
+    fechar(moves, VIEJA)
+    cr.commit()
+    return op, sale
+
+
+def limpiar_en_partes(t, partes):
+    """La misma limpieza cortada después de cada tanda: un CSV por corrida."""
+    def cortar(_c, punto, _tanda):
+        if punto == 'despues_de_guardar':
+            raise KeyboardInterrupt()
+    return [correr('commit', t.salida, cortar if n < partes else None)[0] for n in range(1, partes + 1)]
+
+
+def probar_partes(t):
+    """Seis líneas en una operación, tandas de 2 y tres CSV: se vuelve en cualquier orden, con una sola copia."""
+    tandas_de(2)
+    for orden in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        op, sale = una_operacion(t)
+        antes = estructura(t)
+        limpiezas = limpiar_en_partes(t, 3)
+        bien = [c.guardadas[0] for c in limpiezas] == [2, 2, 2] and op.state == sale.state == 'cancel'
+        vueltas = [volver(t, limpiezas[i])[0] for i in orden]
+        anotar(bien and [v.guardadas[0] for v in vueltas] == [2, 2, 2] and not any(v.falta for v in vueltas),
+               f'tres corridas sobre {op.name}, vueltas en el orden {[i + 1 for i in orden]}: repone 2, 2 y 2')
+        comparar_repuestas(t, '   las tres vueltas juntas', antes, limpiezas, vueltas)
+        limpiar_tienda(t)
+
+    op, sale = una_operacion(t)
+    antes = estructura(t)
+    limpiezas = limpiar_en_partes(t, 3)
+    vuelta, freno = volver(t, limpiezas[1])
+    su.invalidate_all()
+    abiertas = Move.search([('location_id', '=', t.salida), ('state', 'not in', ('done', 'cancel')), ('product_id', 'in', PRODUCTOS)])
+    anotar(not freno and vuelta.guardadas[0] == 2 and len(abiertas) == 2, 'una corrida vuelta y las otras no: quedan 2 repuestas y 4 canceladas')
+    comparar_repuestas(t, '   una de tres', antes, limpiezas, [vuelta])
+    limpiar_tienda(t)
+
+    # El cron 86 en el medio de las corridas: media tienda, cron, el resto, cron y las dos vueltas
+    for orden in ((0, 1), (1, 0)):
+        op, sale = una_operacion(t)
+        enviada = linea(op, producto(), 3)
+        envio = linea(operacion(2, t.salida, t.transito), enviada.product_id, 3, [enviada])
+        hacer(envio, 3)
+        envio.write({'date': datetime.now() - timedelta(days=15)})
+        fechar(enviada | envio, VIEJA)
+        cr.commit()
+        antes, saldos = estructura(t), []
+
+        def cortar(_c, punto, tanda):
+            if (punto, tanda) == ('despues_de_guardar', 1):
+                raise KeyboardInterrupt()
+        primera, _f = correr('commit', t.salida, cortar)
+        correr_cron(t)
+        saldos.append(op.state)
+        resto, freno = correr('commit', t.salida)
+        correr_cron(t, dias=0)
+        vueltas = [volver(t, [primera, resto][i])[0] for i in orden]
+        anotar(not freno and (primera.guardadas[0], resto.guardadas[0]) == (2, 4) and op.state == 'done'
+               and sum(v.guardadas[0] for v in vueltas) == 6 and not any(v.falta for v in vueltas),
+               f'media tienda, cron 86 ({op.name} en {saldos[0]}), el resto, cron 86, y las dos vueltas en el orden '
+               f'{[i + 1 for i in orden]}: repone {[v.guardadas[0] for v in vueltas]}')
+        comparar_repuestas(t, '   con el cron en el medio', antes, [primera, resto], vueltas)
+        limpiar_tienda(t)
+    tandas_de(200)
+
+    # Dos limpiezas que bajan la misma recepción: primero se vuelve la última
+    prod = producto()
+    rec = linea(operacion(t.tipo_recepcion, t.transito, t.existencias), prod, 10)
+    sale_a, sale_b = (linea(operacion(2, t.salida, t.transito), prod, q, [rec]) for q in (6, 4))
+    pick = linea(operacion(3, EXISTENCIAS, t.salida), prod, 4, [sale_b])
+    en_wis(pick.picking_id)
+    fechar(rec | sale_a | sale_b | pick, VIEJA)
+    cr.commit()
+    antes = estructura(t)
+    una, _f = correr('commit', t.salida)
+    anular(pick.picking_id)
+    cr.commit()
+    dos, _f = correr('commit', t.salida)
+    mal, freno = volver(t, una)
+    motivo = next(iter(mal.plan['motivos']), '')
+    v2, _f = volver(t, dos)
+    v1, _f = volver(t, una)
+    movimientos, _o = reemplazos([v2, v1])
+    ahora = estructura(t, movimientos)
+    anotar((una.guardadas[0], dos.guardadas[0], mal.guardadas[0], v2.guardadas[0], v1.guardadas[0]) == (1, 1, 0, 1, 1)
+           and all(ahora[m.id]['linea.product_uom_qty'] == antes[m.id]['linea.product_uom_qty']
+                   and ahora[m.id]['destinos'] == antes[m.id]['destinos'] for m in rec | sale_a | sale_b)
+           and ahora[rec.id]['origenes'] == antes[rec.id]['origenes'],
+           f'dos limpiezas sobre la misma recepción: la primera no vuelve antes que la segunda ({motivo}); después, las dos')
+    limpiar_tienda(t)
+
+
+def probar_operacion_cargada(t):
+    """La original abierta o cancelada, con datos de WIS, remito y factura; compras y rutas de la línea."""
+    compra = su['purchase.order'].search([('order_line.product_id.type', '=', 'product'), ('state', 'in', ('purchase', 'done'))],
+                                         limit=1, order='id desc')
+    ruta = su['stock.route'].search([], limit=1)
+    for como in ('abierta', 'cancelada'):
+        op, sale = una_operacion(t, 3)
+        if como == 'abierta':               # una línea con preparo, que no se limpia
+            rec = linea(op, producto(), 5)
+            out = linea(sale, rec.product_id, 5, [rec])
+            pick = linea(operacion(3, EXISTENCIAS, t.salida), rec.product_id, 5, [out])
+            en_wis(pick.picking_id)
+            fechar(rec | out | pick, VIEJA)
+        una = (op | sale).move_ids[:1] | sale.move_ids[:1]
+        una.write({'route_ids': [(6, 0, ruta.ids)]})
+        renglon = compra.order_line[:1]
+        su.flush_all()
+        if renglon:
+            cr.execute('UPDATE stock_move SET purchase_line_id = %s WHERE id = ANY(%s)', [renglon.id, una.ids])
+            su.invalidate_all()
+            compra._compute_picking_ids()
+            su.flush_all()
+        cr.execute("UPDATE stock_move SET picked = true WHERE id = %s", [una[0].id])
+        cr.commit()
+        su.invalidate_all()
+        cuenta = lambda: (su.flush_all(), su.invalidate_all(), renglon.qty_received, renglon.product_qty, renglon.qty_invoiced,
+                          compra.state, len(compra.picking_ids.filtered(lambda p: p.state != 'cancel')))[2:]
+        antes, compras = estructura(t), cuenta() if renglon else ()
+        limpieza, freno = correr('commit', t.salida)
+        cargadas = cargar_datos(op | sale)
+        otra_sesion("UPDATE stock_picking SET wms_estado = 'preparado' WHERE id = %s", [sale.id])
+        nada, freno = volver(t, limpieza)
+        anotar(not freno and nada.guardadas[0] == 0 and nada.plan['no'][0] == 3 and '«preparado»' in str(nada.plan['quedan'][0][1]),
+               f'original {como}, la salida ya no está en «no_integrado»: no se repone y va a la lista. {nada.plan["quedan"][0][1]}')
+        otra_sesion("UPDATE stock_picking SET wms_estado = 'no_integrado' WHERE id = %s", [sale.id])
+        cr.rollback()
+        cr.execute("""SELECT (SELECT count(*) FROM wis_picking_cola), (SELECT count(*) FROM wis_sync_queue),
+                             (SELECT count(*) FROM wis_envio_log), (SELECT count(*) FROM wms_integracion_log)""")
+        afuera = cr.fetchone()
+        vuelta, freno = volver(t, limpieza)
+        cr.execute("""SELECT (SELECT count(*) FROM wis_picking_cola), (SELECT count(*) FROM wis_sync_queue),
+                             (SELECT count(*) FROM wis_envio_log), (SELECT count(*) FROM wms_integracion_log)""")
+        anotar(cr.fetchone() == afuera, f'original {como}: reponer no deja nada en la cola de WIS ni en sus registros {afuera}')
+        su.invalidate_all()
+        movimientos, operaciones = reemplazos([vuelta])
+        nuevas = {viejo: Picking.browse(nuevo) for nuevo, viejo in operaciones.items()}
+        sucias = [c for viejo, nueva in nuevas.items() for c in cargadas
+                  if nueva[c] and nueva[c] == Picking.browse(viejo)[c] and c != 'active_document']
+        anotar(not freno and vuelta.guardadas[0] == 3 and not vuelta.falta and not sucias
+               and len(nuevas) == (0 if como == 'abierta' else 2),
+               f'original {como}, con {len(cargadas)} datos cargados: {len(nuevas)} operaciones nuevas, y no llevaron '
+               f'{sucias or "ninguno"} {freno or vuelta.falta}')
+        comparar_repuestas(t, f'   original {como}', antes, [limpieza], [vuelta])
+        repuestas = [Move.browse(n) for n, v in movimientos.items() if v in una.ids]
+        anotar(all(m.route_ids == ruta for m in repuestas) and len(repuestas) == 2 and sum(m.picked for m in repuestas) == 1
+               and (not renglon or cuenta() == compras),
+               f'   original {como}: rutas y «picked» como estaban; la compra cuenta igual que antes {compras}')
+        for viejo, nueva in nuevas.items():
+            vieja = Picking.browse(viejo)
+            anotar(all(nueva[c] == vieja[c] for c in ('codigo_unico', 'idPedidoWMS', 'wms_estado', 'backorder_id', 'create_date')),
+                   f'   {nueva.name}: código {nueva.codigo_unico}, {nueva.wms_estado} y fecha de creación como {vieja.name}')
+        limpiar_tienda(t)
+
+
+def probar_freno_previo(t):
+    """La limpieza no escribe si después no se podría volver atrás."""
+    op, sale = una_operacion(t, 2)
+
+    def frena(nombre, parte, armar, desarmar):
+        otra_sesion(armar)
+        try:
+            antes = huella()
+            with contextlib.redirect_stdout(io.StringIO()) as pantalla:
+                informe, freno = correr('informe', t.salida)
+            anotar(not freno and parte in pantalla.getvalue(), f'{nombre}: el informe la nombra')
+            for modo in ('prueba', 'commit'):
+                _c, freno = correr(modo, t.salida)
+                anotar(parte in (freno or '') and huella() == antes and not candados(), f'{nombre}: {modo} frena. {freno}')
+        finally:
+            cr.rollback()
+            otra_sesion(desarmar)
+    frena('columna que nadie decidió', 'stock_picking.x_prueba_3911', 'ALTER TABLE stock_picking ADD COLUMN x_prueba_3911 int',
+          'ALTER TABLE stock_picking DROP COLUMN x_prueba_3911')
+    frena('columna nueva en la línea', 'stock_move.x_prueba_3911', 'ALTER TABLE stock_move ADD COLUMN x_prueba_3911 int',
+          'ALTER TABLE stock_move DROP COLUMN x_prueba_3911')
+    frena('relación nueva con datos', 'x_prueba_3911_rel (1)',
+          f'CREATE TABLE x_prueba_3911_rel (picking_id int REFERENCES stock_picking(id), otro int); '
+          f'INSERT INTO x_prueba_3911_rel VALUES ({sale.id}, 1)', 'DROP TABLE x_prueba_3911_rel')
+    frena('salida en otro estado de WIS', f'{sale.name} está en «enviado»',
+          f"UPDATE stock_picking SET wms_estado = 'enviado' WHERE id = {sale.id}",
+          f"UPDATE stock_picking SET wms_estado = 'no_integrado' WHERE id = {sale.id}")
+    frena('recepción en otro estado de WIS', f'{op.name} está en «despachado»',
+          f"UPDATE stock_picking SET wms_estado = 'despachado' WHERE id = {op.id}",
+          f"UPDATE stock_picking SET wms_estado = 'sin_enviar' WHERE id = {op.id}")
+    frena('operación que es una devolución', f'{op.name} tiene return_id={sale.id}',
+          f'UPDATE stock_picking SET return_id = {sale.id} WHERE id = {op.id}',
+          f'UPDATE stock_picking SET return_id = NULL WHERE id = {op.id}')
+    limpieza, freno = correr('commit', t.salida)
+    anotar(not freno and limpieza.guardadas[0] == 2, f'sin nada de eso, la limpieza corre {freno or ""}')
+    otra_sesion('ALTER TABLE stock_move ADD COLUMN x_prueba_3911 int')
+    antes = huella()
+    for modo in ('prueba', 'commit'):
+        _v, freno = correr(modo, t.salida, clase=CorridaVuelta, RESULTADO=ruta_resultado(limpieza))
+        anotar('stock_move.x_prueba_3911' in (freno or '') and huella() == antes, f'la vuelta, {modo}, hace el mismo control: {freno}')
+    otra_sesion('ALTER TABLE stock_move DROP COLUMN x_prueba_3911')
+    limpiar_tienda(t)
+
+
+def probar_envio_por_destino(t):
+    """Un envío a WIS registrado por la operación donde quedó lo repuesto tiene que frenar la tanda."""
+    for como in ('nueva', 'saldo'):
+        if como == 'nueva':
+            op, _sale = una_operacion(t, 2)
+        else:
+            op, _clases = armar_clases(t, False)
+        limpieza, freno = correr('commit', t.salida)
+        if como == 'saldo':
+            correr_cron(t)
+        saldos, vistos = op.backorder_ids.ids, []
+        tandas_de(1)                    # una cadena por tanda: ninguna otra línea de la tanda está en el saldo
+
+        def registrar(c, punto, tanda):
+            if (punto, tanda) == ('antes_de_verificar', 1):
+                destino = c.destinos[op.id]
+                vistos.append((destino, destino in c.operaciones_nuevas.values(), destino in {
+                    f['picking_id'] for g in c.plan['grupos'][:1] for f in c._filas([g])}))
+                otra_sesion("INSERT INTO wis_envio_log (fecha, picking_ref, endpoint) VALUES (now(), %s, 'armado 3911')", [destino])
+        antes = huella()
+        vuelta, freno = correr('commit', t.salida, registrar, clase=CorridaVuelta, RESULTADO=ruta_resultado(limpieza))
+        otra_sesion("DELETE FROM wis_envio_log WHERE endpoint = 'armado 3911'")
+        tandas_de(200)
+        bien = len(vistos) == 1 and not vistos[0][2] and (
+            vistos[0][1] if como == 'nueva' else op.state == 'done' and vistos[0][0] in saldos and not vistos[0][1])
+        anotar(bien and 'salió un envío a WIS' in (freno or '') and not vuelta.guardadas[0] and huella() == antes,
+               f'envío a WIS por la operación {"nueva" if como == "nueva" else "de saldo"} donde quedó lo repuesto: '
+               f'frena y no guarda ({vistos}). {freno}')
+        limpiar_tienda(t)
+
+
+def paso_medio():
+    t = Tienda(int(os.environ.get('SUCURSAL_MEDIO') or 451))
+    print(f'== Cambios en el medio, en {t.salida}')
+    limpiar_tienda(t)
+    probar_freno_previo(t)
+    probar_operacion_cargada(t)
+    probar_envio_por_destino(t)
+    for propaga in (False, True):
+        for como in ('cron', 'mano'):
+            probar_cron_en_medio(t, propaga, como)
+    probar_partes(t)
+
+
+def retirar_muestras():
+    """Saca de esta base las muestras cargadas antes, con lo que hizo la vuelta: comparten la misma Salida."""
+    cr.execute('SELECT DISTINCT product_id, picking_id FROM stock_move WHERE id > 500000000 AND id < 2000000000')
+    productos = [f[0] for f in cr.fetchall()]
+    if not productos:
+        return
+    cr.execute('SELECT array_agg(id), array_agg(DISTINCT picking_id) FROM stock_move WHERE product_id = ANY(%s)', [productos])
+    moves, pickings = cr.fetchone()
+    for sql, ids in (('DELETE FROM stock_move_move_rel WHERE move_orig_id = ANY(%s)', moves),
+                     ('DELETE FROM stock_move_move_rel WHERE move_dest_id = ANY(%s)', moves),
+                     ('DELETE FROM stock_valuation_layer WHERE product_id = ANY(%s)', productos),
+                     ('DELETE FROM stock_move_line WHERE product_id = ANY(%s)', productos),
+                     ("DELETE FROM ir_model_data WHERE module = '__vuelta_3911__' AND model = 'stock.move' AND res_id = ANY(%s)", moves),
+                     ("DELETE FROM ir_model_data WHERE module = '__vuelta_3911__' AND model = 'stock.picking' AND res_id = ANY(%s)", pickings),
+                     ('DELETE FROM stock_move WHERE id = ANY(%s)', moves),
+                     ('DELETE FROM stock_quant WHERE product_id = ANY(%s)', productos),
+                     ('DELETE FROM stock_warehouse_orderpoint WHERE product_id = ANY(%s)', productos),
+                     ('''DELETE FROM stock_picking p WHERE id = ANY(%s)
+                          AND NOT EXISTS (SELECT 1 FROM stock_move m WHERE m.picking_id = p.id)''', pickings)):
+        cr.execute(sql, [ids])
+    cr.commit()
+    su.invalidate_all()
+    print(f'   se retiró la muestra anterior: {len(moves)} movimientos')
+
+
 # ---------------------------------------------------------------- PASO=muestra
 
 def paso_muestra():
@@ -2028,6 +2654,8 @@ def paso_muestra():
     """
     carpeta = os.environ['CARPETA_MUESTRA']
     corrimiento = int(os.environ.get('CORRIMIENTO') or 500_000_000)
+    medio = os.environ.get('MEDIO') or ''
+    retirar_muestras()
 
     def tabla(nombre):
         with open(os.path.join(carpeta, f'{nombre}.csv'), encoding='utf-8') as archivo:
@@ -2086,7 +2714,9 @@ def paso_muestra():
             assert tipo['code'] == 'incoming', f'falta el tipo {tipo}'
             existe = su['stock.picking.type'].browse(274).copy({
                 'name': f'Muestra 3911 {tipo["id"]}', 'sequence_code': f'M{tipo["id"]}-{corrimiento // 10 ** 8}',
-                'default_location_dest_id': ubicaciones[tipo['default_location_dest_id']]})
+                'default_location_dest_id': ubicaciones[tipo['default_location_dest_id']],
+                'warehouse_id': su['stock.location'].browse(ubicaciones[tipo['default_location_dest_id']]).warehouse_id.id})
+            existe.forum_autoconfirmar_recepcion = tipo['forum_autoconfirmar_recepcion'] == 'True'   # copy() no la trae
             print(f'   tipo {tipo["id"]} ({tipo["sequence_code"]}) creado como {existe.id}')
         tipos[tipo['id']] = existe.id
     su.flush_all()
@@ -2110,7 +2740,7 @@ def paso_muestra():
     insertar('stock_picking', [dict(
         ubicar(p), id=ajustar(p['id']), name=f'{p["name"]}/muestra {corrimiento}', picking_type_id=tipos[p['picking_type_id']],
         state=p['state'], sale_id=venta if p['sale_id'] else None, wms_estado=p['wms_estado'],
-        codigo_unico=p['codigo_unico'], wis_envio_retenido=p['wis_envio_retenido'], company_id=1,
+        codigo_unico=p['codigo_unico'], wis_envio_retenido=p['wis_envio_retenido'], company_id=1, priority='0',
         move_type=p['move_type'], scheduled_date=p['scheduled_date'], create_date=p['create_date'], write_date=p['create_date']) for p in pickings])
     insertar('stock_move', [dict(
         ubicar(m), id=ajustar(m['id']), name='muestra 3911', picking_id=ajustar(m['picking_id']),
@@ -2118,7 +2748,7 @@ def paso_muestra():
         product_uom=m['product_uom'], product_uom_qty=m['product_uom_qty'], product_qty=m['product_qty'],
         quantity=m['quantity'], picked=m['picked'], state=m['state'],
         sale_line_id=linea_venta if m['tiene_linea_venta'] == 'True' else None,
-        procure_method=m['procure_method'], propagate_cancel=m['propagate_cancel'], scrapped=m['scrapped'],
+        procure_method=m['procure_method'], propagate_cancel=m['propagate_cancel'], scrapped=m['scrapped'], priority='0',
         company_id=1, date=m['date'], date_deadline=m['date_deadline'], create_date=m['create_date'],
         write_date=m['create_date']) for m in moves])
     ids = {m['id'] for m in moves}
@@ -2151,7 +2781,8 @@ def paso_muestra():
     # La muestra no trae los campos calculados. El estado y la fecha prevista sí: se recalculan igual,
     # como haría Odoo al tocar la operación, y se dice en cuáles lo guardado no era eso.
     for registros, campos in ((cargados, ('weight', 'is_done', 'unit_factor', 'delay_alert_date')),
-                              (ops, ('weight', 'state', 'scheduled_date', 'has_deadline_issue'))):
+                              (ops, ('weight', 'state', 'scheduled_date', 'has_deadline_issue', 'remito_warehouse_id',
+                                      'wis_skip_eremito'))):
         for campo in campos:
             su.add_to_compute(registros._fields[campo], registros)
     su.flush_all()
@@ -2182,7 +2813,9 @@ def paso_muestra():
     print(f'== Muestra {os.path.basename(carpeta)}: {len(moves)} movimientos, {len(pickings)} operaciones, '
           f'{len(adentro)} vínculos ({len(vinculos) - len(adentro)} con una punta afuera)')
 
-    esperadas, esperadas_rec = tabla('esperado_salidas'), tabla('esperado_recepciones')
+    # La muestra lista también las que no son OUT ni OUTCROSS: el script no las lee.
+    esperadas = [f for f in tabla('esperado_salidas') if f['motivo'] != 'fuera del filtro: tipo de operación']
+    esperadas_rec = tabla('esperado_recepciones')
     for f in esperadas_rec:
         f['accion'] = f['accion'].replace('ya cerrada', 'no se toca')       # el script la lista y no la escribe
     en_base = {corto(m['id']): (m['state'], float(m['product_uom_qty']), float(m['quantity'] or 0)) for m in moves}
@@ -2246,11 +2879,35 @@ def paso_muestra():
     for s in salidas:
         t = Tienda.__new__(Tienda)
         t.salida = s
-        cr.execute('SELECT DISTINCT location_dest_id FROM stock_move WHERE location_id = %s AND id > %s', [s, corrimiento])
-        t.transito = cr.fetchone()[0]
+        cr.execute("""
+            SELECT m.location_dest_id, r.picking_type_id FROM stock_move m
+              JOIN stock_location l ON l.id = m.location_dest_id AND l.usage = 'transit'
+              LEFT JOIN stock_move_move_rel v ON v.move_orig_id = m.id
+              LEFT JOIN stock_move r ON r.id = v.move_dest_id
+              LEFT JOIN stock_picking_type k ON k.id = r.picking_type_id AND k.code = 'incoming'
+             WHERE m.location_id = %s AND m.id > %s
+             GROUP BY 1, 2 ORDER BY bool_or(k.forum_autoconfirmar_recepcion) DESC NULLS LAST, count(*) DESC LIMIT 1""", [s, corrimiento])
+        t.transito, t.tipo_recepcion = cr.fetchone()
         fotos[s] = (t, estructura(t), conteo_por_motivo(s))
-    inicio = time.time()
-    corridas = [correr('commit', s) for s in salidas]
+    inicio, partes = time.time(), {}
+    if medio == 'tres':
+        for s in salidas:                           # la misma limpieza, en tres corridas y tres CSV
+            tandas_de(max(1, sum(1 for f in esperadas if f['accion'] != 'no se toca') // 10))
+            ultima = []
+
+            def cortar(_c, punto, tanda):
+                if (punto, tanda) == ('despues_de_guardar', 3):
+                    raise KeyboardInterrupt()
+            for al_llegar in (cortar, cortar, None):
+                ultima.append(correr('commit', s, al_llegar))
+            partes[s] = [c for c, _f in ultima]
+            tandas_de(200)
+            anotar(not ultima[-1][1] and all(c.guardadas[0] for c in partes[s]),
+                   f'limpieza en tres corridas: {[c.guardadas[0] for c in partes[s]]} líneas {ultima[-1][1] or ""}')
+        corridas = [(partes[s][0], None) for s in salidas]      # el plan de la primera es el entero
+    else:
+        corridas = [correr('commit', s) for s in salidas]
+        partes = {c.sucursal: [c] for c, _f in corridas}
     total = time.time() - inicio
     anotar(not any(f for _c, f in corridas), f'commit termina {[f for _c, f in corridas if f]}')
     comparar_plan('commit', [c for c, _f in corridas])
@@ -2269,8 +2926,8 @@ def paso_muestra():
     otras = [correr('commit', s) for s in salidas]
     anotar(not any(f for _c, f in otras) and not sum(c.guardadas[0] for c, _f in otras) and huella() == despues,
            'una segunda corrida toca 0 líneas')
-    n, u = sum(c.guardadas[0] for c, _f in corridas), sum(c.guardadas[1] for c, _f in corridas)
-    segundos = sum(c.segundos for c, _f in corridas)
+    n, u = (sum(c.guardadas[k] for lista in partes.values() for c in lista) for k in (0, 1))
+    segundos = sum(c.segundos for lista in partes.values() for c in lista)
     evaluadas = sum(len(c.plan['lineas']) for c, _f in corridas)
     print(f'   commit: {n} salidas y {len(esperadas_rec)} recepciones, {u:g} u., en {segundos:.1f} s de escritura y '
           f'{total:.1f} s en total · {60 * (n + len(esperadas_rec)) / segundos:.0f} líneas por minuto · '
@@ -2296,14 +2953,66 @@ def paso_muestra():
     cr.rollback()
     su.invalidate_all(flush=False)
     for corrida, _f in corridas:
-        if corrida.guardadas[0]:
-            t, foto_, conteo = fotos[corrida.sucursal]
-            print(f'== Ida y vuelta, Salida {t.salida}')
-            volver_y_comparar(t, corrida, foto_, conteo, decisiones(corrida))
+        if not corrida.guardadas[0]:
+            continue
+        t, foto_, conteo = fotos[corrida.sucursal]
+        limpiezas = partes[t.salida][1:] + partes[t.salida][:1]         # en otro orden que el de la ida
+        print(f'== Ida y vuelta, Salida {t.salida} {medio}')
+        if not medio.startswith('cron'):
+            volver_y_comparar(t, limpiezas, foto_, conteo, decisiones(corrida))
+            continue
+        hechos = correr_cron(t, dias=0 if medio == 'cron0' else None)
+        anotar(bool(hechos), f'el cron 86 tomó {len(hechos)} recepciones de la muestra')
+        resumen = defaultdict(int)
+        for h in hechos:
+            resumen[h['estado']] += 1
+        print(f'   cron 86 {"con todos los envíos vencidos" if medio == "cron0" else "tal cual"}: {len(hechos)} operaciones, '
+              f'{dict(resumen)}, recibió {sum(h["recibidas"] for h in hechos):g} u. y canceló {sum(h["canceladas"] for h in hechos):g}')
+        vuelta, freno = volver(t, corrida)
+        plan = vuelta.plan
+        anotar(not freno and vuelta.guardadas[0] + plan['no'][0] == corrida.guardadas[0] and not vuelta.resumen,
+               f'vuelta después del cron 86: la limpieza guardó {plan["guardado"]}, repone {vuelta.guardadas}, no se puede '
+               f'{plan["no"]} {plan["motivos"]} {freno or ""}')
+        en_lista = {g['recepcion']['id'] - corrimiento: p for g, p in plan['quedan']}
+        print(f'   recepciones que van a la lista: {len(en_lista)}')
+        for i, p in list(en_lista.items())[:40]:
+            print(f'      {i}: {p}')
+        repuestas = comparar_repuestas(t, 'vuelta después del cron 86', foto_, [corrida], [vuelta])
+        if os.path.exists(os.path.join(carpeta, 'esperado_vuelta.csv')):
+            movimientos, _o = reemplazos([vuelta])
+            hoy = {v: n for n, v in movimientos.items()}
+            cr.execute("""SELECT m.id, m.state, m.product_uom_qty::float8 AS pide, COALESCE(m.quantity, 0)::float8 AS reserva,
+                                 COALESCE(m.propagate_cancel, false) AS propaga, m.procure_method AS metodo,
+                                 ARRAY(SELECT move_orig_id FROM stock_move_move_rel WHERE move_dest_id = m.id) AS origenes,
+                                 ARRAY(SELECT move_dest_id FROM stock_move_move_rel WHERE move_orig_id = m.id) AS destinos
+                            FROM stock_move m WHERE m.id = ANY(%s)""", [[hoy.get(i, i) for i in repuestas]])
+            llevar = lambda ids: sorted(movimientos.get(i, i) - corrimiento for i in ids)
+            real = {movimientos.get(f['id'], f['id']) - corrimiento: (
+                f['pide'], f['state'], f['reserva'], str(f['propaga']), f['metodo'], llevar(f['origenes']),
+                llevar(f['destinos'])) for f in cr.dictfetchall()}
+            cr.rollback()
+            numeros = lambda texto: sorted(corto(i) for i in (texto or '').replace(';', ' ').replace(',', ' ').replace('|', ' ').split())
+            debe = {corto(f['id']): (
+                float(f['vuelve_a_cantidad']), f['vuelve_a_estado'], float(f['vuelve_a_reservado'] or 0), f['propagate_cancel'],
+                f['procure_method'], numeros(f['origenes']), numeros(f['destinos'])) for f in tabla('esperado_vuelta')}
+            comparar('esperado_vuelta.csv', 'lo repuesto (cantidad, estado, reserva, propagate, método y vínculos)',
+                     {i: v for i, v in debe.items() if i in real}, real)
+            de_lista = {corto(f['recepcion_id']) for f in tabla('esperado_vuelta')} - {i for i in real}
+            anotar(de_lista == en_lista.keys(), f'todo lo de esperado_vuelta.csv está repuesto o en la lista: {len(de_lista)} recepciones en la lista')
+        como_esta = lambda m: (vns['clase'](m.state), m.product_uom_qty)
+        vivas = {i: como_esta(Move.browse(i)) for i in reemplazos([vuelta])[0]}
+        correr_cron(t, dias=0)
+        cambiadas = [i for i, v in vivas.items() if v != como_esta(Move.browse(i))]
+        anotar(not cambiadas, f'el cron 86 de la noche siguiente no toca lo que se creó de nuevo: {len(vivas)} líneas, {len(cambiadas)} cambiadas')
+        otra, freno = volver(t, corrida)
+        anotar(not freno and not otra.guardadas[0], f'repetir la vuelta no repone nada {freno or ""}')
 
 
-PASOS = {'casos': paso_casos, 'frenos': paso_frenos, 'cortes': paso_cortes, 'morir': paso_morir, 'volumen': paso_volumen, 'vuelta': paso_vuelta,
+PASOS = {'medio': paso_medio, 'casos': paso_casos, 'frenos': paso_frenos, 'cortes': paso_cortes, 'morir': paso_morir, 'volumen': paso_volumen, 'vuelta': paso_vuelta,
          'muestra': paso_muestra}
 for paso in os.environ['PASO'].split(','):
     PASOS[paso]()
+if REPONIBLES[0]:
+    print(f'\n   la vuelta puede reponer el 100 % después de cada limpieza: {REPONIBLES[0]} limpiezas, '
+          f'{REPONIBLES[1]} líneas revisadas')
 print(f'\n== {len(FALLAS)} fallas' + ''.join(f'\n   {f}' for f in FALLAS))
