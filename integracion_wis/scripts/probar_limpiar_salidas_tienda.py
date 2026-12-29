@@ -15,9 +15,12 @@ PASO (uno, o varios separados por comas):
     vuelta     ida y vuelta de una tienda, frenos y cambios de otra persona en el medio
     medio      la vuelta con el cron 86, una recepción a mano o varias limpiezas en el medio, y con la
                operación original abierta, cancelada o hecha, cargada de datos fiscales y de WIS
+    retomar    limpiezas que mueren sin cerrar su CSV y se retoman, y la vuelta con todos los CSV. PARTES
+               corre sólo algunas
     muestra    carga la muestra real de CARPETA_MUESTRA, compara id por id con lo esperado, y hace
                la ida y vuelta completa. PROPAGA=si la corre con propagate_cancel en verdadero.
-               MEDIO=tres hace la limpieza en tres corridas; MEDIO=cron corre el cron 86 antes de volver
+               MEDIO=tres hace la limpieza en tres corridas; MEDIO=muertas, igual, con las dos primeras muertas
+               de golpe; MEDIO=cron corre el cron 86 antes de volver
 
 Deja en CARPETA/conteos.csv una fila por cada limpieza guardada y por cada vuelta: guardado, repuesto y no
 repuesto, con los motivos.
@@ -30,6 +33,7 @@ import csv
 import errno
 import glob
 import io
+import itertools
 import json
 import os
 import random
@@ -239,7 +243,7 @@ def correr(modo, salida, al_llegar=None, hora=None, clase=None, **extra):
         informe, freno = correr('informe', salida, clase=clase, RESULTADO=extra.get('RESULTADO'))
         plan = {'n': 0, 'u': 0, 'no': (0, 0)} if freno else informe.plan
         parametros.update(LIMITE_U=str(plan['u'] or 1), ESPERADO_LINEAS=str(plan['n']), ESPERADO_U=str(plan['u']),
-                          MARGEN_PCT='0', CONFIRMAR=f'VOLVER-{salida}', ACEPTAR_SIN_REPONER=str(plan['no'][0]))
+                          MARGEN_PCT='0', CONFIRMAR=f'VOLVER-{salida}', ACEPTAR_SIN_REPONER=str(plan['no'][0] + plan.get('sin', (0,))[0]))
     elif modo == 'commit':
         parametros.update(LIMITE_U='1000000', ESPERADO_LINEAS='0', ESPERADO_U='0', MARGEN_PCT='0')
         if 'ESPERADO_LINEAS' not in extra:
@@ -276,7 +280,7 @@ def anotar_conteos(corrida, salida, vuelta, freno):
         if nueva:
             escribir(['cuándo', 'base', 'paso', 'salida', 'qué', 'corrida', 'de la limpieza', 'guardado por la limpieza (líneas)',
                       'guardado (u.)', 'repuesto ahora', 'repuesto (u.)', 'ya estaba', 'no se puede', 'no se puede (u.)',
-                      'cierra', 'motivos', 'freno', 'cortado o salteado'])
+                      'cierra', 'motivos', 'freno', 'cortado o salteado', 'sin explicación (aparte)'])
         momento = [time.strftime('%d/%m %H:%M:%S'), base, ETIQUETA or os.environ['PASO'], salida]
         if vuelta:
             fila = plan['guardado'], (corrida.guardadas[0], round(corrida.guardadas[1], 4)), plan['ya'], plan['no']
@@ -284,7 +288,7 @@ def anotar_conteos(corrida, salida, vuelta, freno):
             cierra = fila[0][0] == fila[1][0] + fila[2][0] + fila[3][0] + falta
             escribir(momento + ['vuelta', corrida.corrida, corrida.origen, *fila[0], *fila[1], fila[2][0], *fila[3],
                                 'sí' if cierra else 'NO', json.dumps(plan['motivos'], ensure_ascii=False),
-                                freno or ' '.join(corrida.resumen), falta])
+                                freno or ' '.join(corrida.resumen), falta, plan.get('sin', (0,))[0]])
         else:
             escribir(momento + ['limpieza', corrida.corrida, '', corrida.guardadas[0], round(corrida.guardadas[1], 4)]
                      + [''] * 7 + [freno or ''])
@@ -300,13 +304,17 @@ def todo_se_repone(limpieza, salida):
     os.makedirs(carpeta)
     corrida = CorridaVuelta(env, {'SUCURSAL': str(salida), 'CARPETA': carpeta,  # noqa: F821
                                   'RESULTADO': ruta_resultado(limpieza)})
-    with contextlib.redirect_stdout(io.StringIO()):
-        corrida.correr()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            corrida.correr()
+    except FrenoVuelta as error:
+        return anotar(False, f'la limpieza guardó {limpieza.guardadas} y la vuelta frena: {error}')
     REPONIBLES[0] += 1
     REPONIBLES[1] += limpieza.guardadas[0]
     if (corrida.plan['n'], round(corrida.plan['u'], 4)) != (limpieza.guardadas[0], round(limpieza.guardadas[1], 4)):
         anotar(False, f'la limpieza guardó {limpieza.guardadas} y la vuelta sólo puede reponer {corrida.plan["n"]} líneas: '
                f'{[(g["clave"], p) for g, p in corrida.plan["quedan"]][:3]}')
+    return None
 
 
 def conteo_por_motivo(salida):
@@ -343,6 +351,8 @@ def leer_csv(corrida, parte):
 
 
 def ruta_resultado(corrida):
+    if getattr(corrida, 'ruta_junta', None):        # copiada a una carpeta con las de otras corridas
+        return corrida.ruta_junta
     return glob.glob(os.path.join(corrida.carpeta_csv, '*_resultado.csv'))[0]
 
 
@@ -1768,6 +1778,19 @@ CONEXIONES = {'conexion antes_de_bloquear': (1, 2, 'deshecho'), 'conexion antes_
               'sin_base en_el_commit': (2, 3, 'SIN CONFIRMAR: mirar en la base')}
 
 
+def paso_morir_vuelta(salida, al_llegar):
+    """Una vuelta atrás que muere."""
+    datos = {'SUCURSAL': str(salida), 'CARPETA': os.path.join(CARPETA, 'informe'), 'RESULTADO': os.environ['VUELTA_MORIR']}
+    os.makedirs(datos['CARPETA'])
+    informe = CorridaVuelta(env, datos)  # noqa: F821
+    informe.correr()
+    corrida = CorridaVuelta(env, dict(  # noqa: F821
+        datos, MODO='commit', CARPETA=CARPETA, LIMITE_U=str(informe.plan['u']), ESPERADO_LINEAS=str(informe.plan['n']),
+        ESPERADO_U=str(informe.plan['u']), MARGEN_PCT='0', CONFIRMAR=f'VOLVER-{salida}'))
+    corrida.al_llegar = al_llegar
+    vns['_limpieza']['terminar'](corrida)
+
+
 def paso_morir():
     """Corre en un proceso aparte que se mata a sí mismo con SIGKILL en la tanda 2."""
     momento, salida = os.environ['MOMENTO'], int(os.environ['SUCURSAL_MORIR'])
@@ -1779,9 +1802,16 @@ def paso_morir():
     def al_llegar(c, punto, tanda):
         if tanda == 2 and punto == momento:
             matar()
-        if tanda == 2 and momento.endswith(f' {punto}'):
+        if tanda == 2 and momento.startswith('conexion') and momento.endswith(f' {punto}'):
             c.al_llegar = None
             otra_sesion('SELECT pg_terminate_backend(%s)', [cr._cnx.get_backend_pid()])
+        if (tanda, momento) == (2, f'congelar {punto}'):        # deja de responder, con la conexión y el candado vivos
+            os.kill(os.getpid(), signal.SIGSTOP)
+        if momento.startswith('disco ') and (tanda, punto) == (2, momento.split()[1]):
+            def sin_lugar(datos):           # y sigue lleno: ni el cierre entra
+                original_(datos[:len(datos) // 2])
+                raise OSError(errno.ENOSPC, 'No space left on device (simulado)')
+            original_, c.resultado.escribir_en_disco = c.resultado.escribir_en_disco, sin_lugar
         if (tanda, punto) == (2, 'antes_de_guardar') and momento.endswith('en_el_commit'):
             def commit_sin_respuesta():         # llega a la base, y la respuesta se pierde
                 original()
@@ -1804,6 +1834,8 @@ def paso_morir():
             break
         cr.rollback()
         time.sleep(0.5)
+    if os.environ.get('VUELTA_MORIR'):
+        return paso_morir_vuelta(salida, al_llegar)
     n, u = conteo_sql(salida)
     corrida = Corrida(env, {'MODO': 'commit', 'SUCURSAL': str(salida), 'CARPETA': CARPETA, 'LIMITE_U': '1000',  # noqa: F821
                             'ESPERADO_LINEAS': str(n), 'ESPERADO_U': str(u), 'MARGEN_PCT': '0'})
@@ -1894,6 +1926,8 @@ def reemplazos(vueltas):
     """Lo repuesto llevado a los números de antes: ({línea: original}, {operación: original})."""
     movimientos, operaciones = {}, {}
     for vuelta in vueltas:
+        if not hasattr(vuelta, 'resultado'):        # frenó antes de escribir
+            continue
         for f in leer_csv(vuelta, 'resultado'):
             if f['move_id_nuevo']:
                 viejo, op = int(f['move_id']), int(f['picking_id'])
@@ -1902,7 +1936,7 @@ def reemplazos(vueltas):
     return movimientos, {n: v for n, v in operaciones.items() if n != v}
 
 
-def volver_y_comparar(t, limpiezas, antes, conteo, primera):
+def volver_y_comparar(t, limpiezas, antes, conteo, primera, al_volver=None):
     """Informe, prueba y commit de cada vuelta, repetición, y una limpieza nueva."""
     vueltas = []
     for limpieza in limpiezas:
@@ -1915,6 +1949,8 @@ def volver_y_comparar(t, limpiezas, antes, conteo, primera):
         anotar(not freno and not vuelta.falta and vuelta.guardadas[0] == limpieza.guardadas[0] and not vuelta.resumen,
                f'vuelta, commit repone las {vuelta.guardadas[0]} líneas, {vuelta.guardadas[1]:g} u., '
                f'en {getattr(vuelta, "segundos", 0):.1f} s {freno or vuelta.falta}')
+    if al_volver:                       # antes de limpiar otra vez
+        al_volver(vueltas)
     movimientos, operaciones = reemplazos(vueltas)
     ahora, sin_copiar = estructura(t, movimientos, operaciones), defaultdict(int)
     ops_nuevas = set(operaciones.values())
@@ -2059,11 +2095,15 @@ def paso_vuelta():
     frena('CSV de otra tienda', 'es de la Salida', salida=otra.salida, CONFIRMAR=f'VOLVER-{otra.salida}')
     frena('CSV de otra base', 'es de otra base', RESULTADO=copia('otra_base', lambda x: reencadenar(
         x, lambda v: v.replace(base, 'bots_otra'))))
-    frena('CSV cortado, sin su plan', 'no está el plan', RESULTADO=copia('medio', lambda x: x[:len(x) // 2]))
-    frena('CSV cortado a mitad de una fila', 'faltan en el CSV', RESULTADO=copia(
-        'medio', lambda x: x[:len(x) // 4], con_plan=True))
-    frena('CSV sin las últimas filas', 'faltan en el CSV', RESULTADO=copia(
-        'corto', lambda x: ''.join(lineas(x)[:6]), con_plan=True))
+    frena('CSV cortado, sin su plan', 'Copiá al lado el _plan.csv', RESULTADO=copia('medio', lambda x: x[:len(x) // 2]))
+    for nombre_, cambio_ in (('CSV cortado a mitad de una fila', lambda x: x[:len(x) // 4]),
+                             ('CSV sin las últimas filas', lambda x: ''.join(lineas(x)[:6]))):
+        aparte = os.path.join(CARPETA, f'aparte_{time.time_ns()}')      # sin otro CSV que lo explique
+        os.makedirs(aparte)
+        corta = copia('corto', cambio_, con_plan=True)
+        for r in (corta.replace('_resultado', '_plan'), corta):
+            r = shutil.move(r, aparte)
+        frena(nombre_, 'sin explicación', RESULTADO=r, ACEPTAR_SIN_REPONER=0)
     frena('CSV vacío', 'no es un CSV', RESULTADO=copia('vacio', lambda x: ''))
     frena('CSV con una cantidad cambiada', 'fue cambiado', RESULTADO=copia(
         'cambiado', lambda x: x.replace(',cancelar,sin origen vivo,', ',bajar,sin origen vivo,', 1)))
@@ -2279,12 +2319,12 @@ def armar_clases(t, propaga, juntas=False):
     return op, clases
 
 
-def cargar_datos(picking):
-    """Llena en la original todo lo que no se copia, como si ya hubiera salido, facturado e impreso."""
-    valores = {}
-    for c in ns['NO_COPIAR']['stock_picking']:
-        campo = Picking._fields.get(c)
-        if not campo or not campo.column_type or c in ns['SIN_VALOR']['stock_picking'] or c == 'wis_envio_retenido':
+def cargar_datos(registros, salvo=('wis_envio_retenido',)):
+    """Llena en las originales todo lo que no se copia, como si ya hubieran salido, facturado e impreso."""
+    valores, tabla = {}, registros._table
+    for c in ns['NO_COPIAR'][tabla]:
+        campo = registros._fields.get(c)
+        if not campo or not campo.column_type or c in ns['SIN_VALOR'][tabla] or c in salvo:
             continue
         if campo.type == 'many2one':
             cr.execute(f'SELECT min(id) FROM {su[campo.comodel_name]._table}')
@@ -2294,11 +2334,55 @@ def cargar_datos(picking):
                 campo.type, 'dato de la original'[:getattr(campo, 'size', None) or 99])
     valores = {c: v for c, v in valores.items() if v is not None}
     su.flush_all()
-    cr.execute(f"""UPDATE stock_picking SET {', '.join(f'"{c}" = %s' for c in valores)} WHERE id = ANY(%s)""",
-               list(valores.values()) + [picking.ids])
+    cr.execute(f"""UPDATE {tabla} SET {', '.join(f'"{c}" = %s' for c in valores)} WHERE id = ANY(%s)""",
+               list(valores.values()) + [registros.ids])
     cr.commit()
     su.invalidate_all()
     return list(valores)
+
+
+def probar_lo_que_no_se_copia(t):
+    """Lo que no se copia queda vacío en lo repuesto, y si algo se copiara, la vuelta frena y no guarda."""
+    op, sale = una_operacion(t, 2)
+    antes = estructura(t)
+    limpieza, _f = correr('commit', t.salida)
+    lineas = (op | sale).move_ids
+    # Con una cantidad en la cancelada esa cadena ya no se repone: es otro control.
+    cargadas = {'stock_picking': cargar_datos(op | sale), 'stock_move': cargar_datos(lineas, salvo=('quantity',))}
+    defecto = {tabla: su[tabla.replace('_', '.')].default_get(cargadas[tabla]) for tabla in cargadas}
+    ruta, limpia, probados = ruta_resultado(limpieza), huella(), []
+    for tabla, columnas in cargadas.items():
+        grupos = defaultdict(list)
+        for columna in columnas:
+            if defecto[tabla].get(columna) is not True:     # si el valor por defecto es «sí», copiarlo no se nota
+                grupos[ns['NO_COPIAR'][tabla][columna]].append(columna)
+        for porque, suyas in grupos.items():
+            def copiar(c, punto, _tanda, tabla=tabla, suyas=suyas):
+                if punto == 'antes_de_verificar':
+                    pares = c.nuevos if tabla == 'stock_move' else c.operaciones_nuevas
+                    c.cr.execute(f"""UPDATE {tabla} n SET {', '.join(f'"{x}" = v."{x}"' for x in suyas)}
+                                       FROM {tabla} v, unnest(%s, %s) AS par(viejo, nuevo)
+                                      WHERE v.id = par.viejo AND n.id = par.nuevo""", [list(pares), list(pares.values())])
+                    c.env.invalidate_all()
+            v, freno = volver_csv(t, ruta, al_llegar=copiar)
+            nombradas = [x for x in suyas if f': {x} era ' in (freno or '')]
+            probados += suyas
+            anotar('no quedó igual que lo cancelado' in (freno or '') and nombradas and not v.guardadas[0] and huella() == limpia,
+                   f'si en {tabla} se copiara «{porque}» ({len(suyas)} columnas): frena, nombra {nombradas[:3]} y no guarda nada '
+                   f'{"" if nombradas else freno}')
+    v, freno = volver_csv(t, ruta)
+    movimientos, operaciones = reemplazos([v])
+    vacio = lambda valor: valor in (None, False, 0, '')
+    llenas = []
+    for tabla, pares in (('stock_move', movimientos), ('stock_picking', operaciones)):
+        cr.execute(f'SELECT to_jsonb(x) AS fila FROM {tabla} x WHERE id = ANY(%s)', [list(pares)])
+        llenas += [f'{tabla}.{x}={f["fila"][x]}' for f in cr.dictfetchall() for x in cargadas[tabla]
+                   if not vacio(f['fila'][x]) and f['fila'][x] != defecto[tabla].get(x)]
+    mal = quedo_igual(t, antes, [v])
+    anotar(not freno and v.guardadas[0] == 2 and len(movimientos) == 4 and len(operaciones) == 2 and not llenas and not mal,
+           f'con {len(cargadas["stock_picking"])} columnas llenas en la operación y {len(cargadas["stock_move"])} en la línea '
+           f'canceladas, en lo repuesto quedan vacías o con su valor por defecto {freno or ""} {llenas[:5] or ""} {mal[:3] or ""}')
+    limpiar_tienda(t)
 
 
 def probar_cron_en_medio(t, propaga, como):
@@ -2613,6 +2697,7 @@ def paso_medio():
     probar_freno_previo(t)
     probar_operacion_cargada(t)
     probar_envio_por_destino(t)
+    probar_lo_que_no_se_copia(t)
     for propaga in (False, True):
         for como in ('cron', 'mano'):
             probar_cron_en_medio(t, propaga, como)
@@ -2623,14 +2708,20 @@ def retirar_muestras():
     """Saca de esta base las muestras cargadas antes, con lo que hizo la vuelta: comparten la misma Salida."""
     cr.execute('SELECT DISTINCT product_id, picking_id FROM stock_move WHERE id > 500000000 AND id < 2000000000')
     productos = [f[0] for f in cr.fetchall()]
-    if not productos:
+    # También sus operaciones sin líneas, y las líneas que otra prueba haya metido en ellas.
+    cr.execute('SELECT array_agg(id) FROM stock_picking WHERE id > 500000000 AND id < 2000000000')
+    operaciones = cr.fetchone()[0] or []
+    if not productos and not operaciones:
         return
-    cr.execute('SELECT array_agg(id), array_agg(DISTINCT picking_id) FROM stock_move WHERE product_id = ANY(%s)', [productos])
+    cr.execute('SELECT array_agg(id), array_agg(DISTINCT picking_id) FROM stock_move WHERE product_id = ANY(%s) OR picking_id = ANY(%s)',
+               [productos, operaciones])
     moves, pickings = cr.fetchone()
+    moves, pickings = moves or [], sorted({p for p in pickings or [] if p} | set(operaciones))
     for sql, ids in (('DELETE FROM stock_move_move_rel WHERE move_orig_id = ANY(%s)', moves),
                      ('DELETE FROM stock_move_move_rel WHERE move_dest_id = ANY(%s)', moves),
                      ('DELETE FROM stock_valuation_layer WHERE product_id = ANY(%s)', productos),
                      ('DELETE FROM stock_move_line WHERE product_id = ANY(%s)', productos),
+                     ('DELETE FROM stock_move_line WHERE move_id = ANY(%s)', moves),
                      ("DELETE FROM ir_model_data WHERE module = '__vuelta_3911__' AND model = 'stock.move' AND res_id = ANY(%s)", moves),
                      ("DELETE FROM ir_model_data WHERE module = '__vuelta_3911__' AND model = 'stock.picking' AND res_id = ANY(%s)", pickings),
                      ('DELETE FROM stock_move WHERE id = ANY(%s)', moves),
@@ -2642,6 +2733,624 @@ def retirar_muestras():
     cr.commit()
     su.invalidate_all()
     print(f'   se retiró la muestra anterior: {len(moves)} movimientos')
+
+
+# ---------------------------------------------------------------- PASO=retomar
+
+MOMENTOS = ('antes_de_guardar', 'despues_de_guardar', 'a_mitad_de_confirmar')
+
+
+class Muerte(BaseException):
+    """Hace de SIGKILL: después de esto no se escribe una letra más en el CSV."""
+
+
+def morir_en(momento, tanda_=2):
+    """Para `correr`: la limpieza muere ahí, y deja el CSV como lo deja un proceso que se mata."""
+    def al_llegar(c, punto, tanda):
+        if tanda != tanda_ or punto != ('despues_de_guardar' if momento == 'a_mitad_de_confirmar' else momento):
+            return
+        if momento == 'a_mitad_de_confirmar':
+            original = c.resultado.escribir_en_disco
+
+            def a_medias(datos):
+                c.resultado.largo += original(datos[:len(datos) * 2 // 3])
+                c.resultado.agregar = lambda *_a: None
+                raise Muerte()
+            c.resultado.escribir_en_disco = a_medias
+            return
+        c.resultado.agregar = lambda *_a: None
+        raise Muerte()
+    return al_llegar
+
+
+def juntar(carpeta, origen, nombre):
+    """Copia el plan y el resultado de una corrida a la carpeta común. Devuelve la ruta del resultado."""
+    os.makedirs(carpeta, exist_ok=True)
+    for parte in ('plan', 'resultado'):
+        shutil.copy(glob.glob(os.path.join(origen, f'3911_*_{parte}.csv'))[0], os.path.join(carpeta, f'{nombre}_{parte}.csv'))
+    return os.path.join(carpeta, f'{nombre}_resultado.csv')
+
+
+def sin_cierre(ruta):
+    with open(ruta, encoding='utf-8', errors='replace') as archivo:
+        return ',cierre,' not in archivo.read()
+
+
+def limpiar_muriendo(t, carpeta, muertes, terminar=True):
+    """Una corrida por cada muerte y una que termina. Devuelve [(ruta del CSV, líneas guardadas)]."""
+    corridas = []
+    for n, momento in enumerate(muertes + ((None,) if terminar else ()), 1):
+        corrida, _freno = correr('commit', t.salida, momento and morir_en(momento))
+        corridas.append((juntar(carpeta, corrida.carpeta_csv, f'corrida{n}'), corrida.guardadas[0]))
+    return corridas
+
+
+def volver_csv(t, ruta, modo='commit', **extra):
+    return correr(modo, t.salida, extra.pop('al_llegar', None), clase=CorridaVuelta, RESULTADO=ruta, **extra)
+
+
+def quedo_igual(t, antes, vueltas):
+    """Todo lo que estaba abierto lo está una sola vez, con los mismos datos. Devuelve lo que no."""
+    movimientos, operaciones = reemplazos(vueltas)
+    ahora = estructura(t, movimientos, operaciones)
+    cr.execute("SELECT count(*) FROM stock_move WHERE location_id IN (%s, %s) AND state NOT IN ('done', 'cancel')", [t.salida, t.transito])
+    abiertas = cr.fetchone()[0]
+    cr.rollback()
+    fuera = {f'linea.{c}' for c in ns['NO_COPIAR']['stock_move']} | {'linea.weight'}
+    ver = lambda f: {k: vns['clase'](v) if k == 'linea.state' else v for k, v in f.items()
+                     if (k.startswith('linea.') or k in ('origenes', 'destinos')) and k not in fuera}
+    mal = [i for i in antes.keys() | ahora.keys() if i not in antes or i not in ahora or ver(antes[i]) != ver(ahora[i])]
+    return mal + ([f'{abiertas} abiertas y eran {len(antes)}'] if abiertas != len(antes) else [])
+
+
+def volver_todas(t, titulo, antes, corridas, orden):
+    """Vuelve los CSV en ese orden: cada uno repone lo suyo, sin nada en la lista, y repetir no cambia nada."""
+    vueltas = [volver_csv(t, corridas[i][0]) for i in orden]
+    dio, tenia = [v.guardadas[0] for v, _f in vueltas], [corridas[i][1] for i in orden]
+    mal = quedo_igual(t, antes, [v for v, _f in vueltas if hasattr(v, 'resultado')])
+    repetidas = [volver_csv(t, corridas[i][0]) for i in orden]
+    anotar(not any(f or v.falta for v, f in vueltas + repetidas) and dio == tenia and not mal
+           and not sum(v.guardadas[0] for v, _f in repetidas),
+           f'{titulo}, vueltas {[i + 1 for i in orden]}: reponen {dio} de {tenia}; la base queda como antes '
+           f'({len(antes)} líneas) y repetir no repone nada '
+           f'{next((f or v.falta for v, f in vueltas + repetidas if f or v.falta), "")[:260]} {mal[:3] or ""}')
+
+
+def tiendas_limpias(n):
+    cr.execute("SELECT id FROM stock_location WHERE usage = 'internal' AND complete_name LIKE 'POLO/Salida %%' ORDER BY id")
+    elegidas = []
+    for (salida,) in cr.fetchall():
+        try:
+            t = Tienda(salida)
+        except TypeError:               # sin rutas completas en esta base
+            continue
+        cr.execute("""SELECT count(*) FROM stock_move WHERE state NOT IN ('done', 'cancel') AND location_id IN (%s, %s)""",
+                   [t.salida, t.transito])
+        if not cr.fetchone()[0] and t.transito not in {e.transito for e in elegidas}:
+            elegidas.append(t)
+        if len(elegidas) == n:
+            break
+    cr.rollback()
+    return elegidas
+
+
+def lanzar(t, momento, carpeta, **mas):
+    """Una limpieza, o una vuelta, en un proceso aparte que muere de verdad."""
+    os.makedirs(carpeta)
+    return subprocess.Popen(
+        [sys.executable, sys.argv[0], 'shell', '-c', config.rcfile, '-d', base, '--no-http', '--log-level=error'],
+        stdin=open(os.path.join(SCRIPTS, 'probar_limpiar_salidas_tienda.py')), stdout=open(os.path.join(carpeta, 'pantalla.txt'), 'w'),
+        stderr=subprocess.DEVNULL, env=dict(os.environ, PASO='morir', MOMENTO=momento, SUCURSAL_MORIR=str(t.salida),
+                                            CARPETA=carpeta, **mas))
+
+
+# Corte y momento: lo que se le pasa al proceso que muere. Tandas de 2: guarda la primera, y la segunda si llegó.
+CORTES = {('SIGKILL', 'antes de guardar'): 'antes_de_guardar', ('SIGKILL', 'justo después de guardar'): 'despues_de_guardar',
+          ('SIGKILL', 'al confirmar en el CSV'): 'a_mitad_de_confirmar',
+          ('conexión perdida', 'antes de guardar'): 'conexion antes_de_guardar',
+          ('conexión perdida', 'justo después de guardar'): 'conexion en_el_commit',
+          ('conexión perdida', 'al confirmar en el CSV'): 'conexion despues_de_guardar',
+          ('disco lleno', 'antes de guardar'): 'disco antes_de_verificar',
+          ('disco lleno', 'justo después de guardar'): 'disco antes_de_guardar',
+          ('disco lleno', 'al confirmar en el CSV'): 'disco despues_de_guardar'}
+
+
+def probar_muertes_reales(cuantas, ordenes):
+    """Cada corte en cada momento, en procesos aparte: `cuantas` corridas mueren y una más termina."""
+    titulos = list(CORTES)
+    casos = [(titulo, orden) for i, titulo in enumerate(titulos) for orden in ordenes(i)]
+    libres = tiendas_limpias(9)
+    for desde in range(0, len(casos), len(libres)):
+        armados = []
+        for (titulo, orden), t in zip(casos[desde:], libres):
+            simples(t, 10, 5)
+            carpeta = os.path.join(CARPETA, f'retomar_{t.salida}_{time.time_ns()}')
+            armados.append((titulo, orden, t, carpeta, estructura(t), []))
+        for n in range(1, cuantas + 1):
+            procesos = []
+            for titulo, _o, t, carpeta, _a, corridas in armados:
+                antes = conteo_sql(t.salida)[0]
+                procesos.append((lanzar(t, CORTES[titulo], f'{carpeta}_p{n}'), t, carpeta, corridas, antes))
+            for proceso, t, carpeta, corridas, antes in procesos:
+                proceso.wait(300)
+                corridas.append((juntar(carpeta, f'{carpeta}_p{n}', f'corrida{n}'), antes - conteo_sql(t.salida)[0]))
+        for titulo, orden, t, carpeta, antes, corridas in armados:
+            abiertos = all(sin_cierre(ruta) for ruta, _n in corridas)
+            corrida, _f = correr('commit', t.salida)
+            corridas.append((juntar(carpeta, corrida.carpeta_csv, f'corrida{cuantas + 1}'), corrida.guardadas[0]))
+            if not abiertos or sum(n for _r, n in corridas) != 10:
+                anotar(False, f'{titulo}: no quedó armado {corridas} {abiertos}')
+            volver_todas(t, f'{titulo[0]}, {titulo[1]}, mueren {cuantas}', antes, corridas, orden)
+        limpiar_tienda(libres[0])               # cierra lo armado en todas
+
+
+def probar_ordenes(t):
+    """La misma muerte, simulada, con todos los órdenes de vuelta: dos y tres corridas."""
+    for momento in MOMENTOS:
+        for cuantas in (1, 2):
+            for orden in itertools.permutations(range(cuantas + 1)):
+                una_operacion(t, 12)
+                antes = estructura(t)
+                corridas = limpiar_muriendo(t, os.path.join(CARPETA, f'ordenes_{time.time_ns()}'), (momento,) * cuantas)
+                volver_todas(t, f'{momento}, mueren {cuantas}', antes, corridas, orden)
+                limpiar_tienda(t)
+
+
+def probar_volver_antes(t):
+    for momento in MOMENTOS:
+        una_operacion(t, 8)
+        antes, carpeta = estructura(t), os.path.join(CARPETA, f'antes_{time.time_ns()}')
+        (primera,), vueltas = limpiar_muriendo(t, carpeta, (momento,), terminar=False), []
+        v1, f1 = volver_csv(t, primera[0])
+        igual = not quedo_igual(t, antes, [v1])
+        limpieza, _f = correr('commit', t.salida)
+        segunda = juntar(carpeta, limpieza.carpeta_csv, 'corrida2')
+        v2, f2 = volver_csv(t, segunda)
+        mal = quedo_igual(t, antes, [v1, v2])
+        v3, f3 = volver_csv(t, primera[0])
+        anotar(not (f1 or f2 or f3 or v1.falta or v2.falta or v3.falta) and igual and not mal
+               and (v1.guardadas[0], v2.guardadas[0], v3.guardadas[0]) == (primera[1], 8, 0),
+               f'muere {momento}, se vuelve ({v1.guardadas[0]}), se limpia de cero (8), se vuelve ({v2.guardadas[0]}) y se repite la '
+               f'primera: la base queda como antes {f1 or f2 or f3 or v3.falta} {mal[:3] or ""}')
+        limpiar_tienda(t)
+
+
+def probar_otra_carpeta(t):
+    una_operacion(t, 8)
+    antes, carpeta = estructura(t), os.path.join(CARPETA, f'aparte_{time.time_ns()}')
+    (primera, segunda) = limpiar_muriendo(t, carpeta, ('despues_de_guardar',))
+    lejos = os.path.join(carpeta, 'otra')
+    os.makedirs(lejos)
+    for parte in ('plan', 'resultado'):
+        shutil.move(segunda[0].replace('_resultado', f'_{parte}'), lejos)
+    segunda = os.path.join(lejos, os.path.basename(segunda[0])), segunda[1]
+    limpia = huella()
+    with contextlib.redirect_stdout(io.StringIO()) as pantalla:
+        informe, freno = volver_csv(t, primera[0], 'informe')
+    texto = pantalla.getvalue()
+    anotar(not freno and informe.plan.get('sin') == (4, 40.0) and informe.plan['no'] == (0, 0) and informe.plan['n'] == 4
+           and 'ACEPTAR_SIN_REPONER=4' in texto and 'juntá en ' + carpeta in texto and 'busco otras limpiezas' in texto,
+           f'el segundo CSV en otra carpeta: el informe repone 4, cuenta 4 aparte y pide juntarlos {freno or ""}')
+    _v, freno = volver_csv(t, primera[0], ACEPTAR_SIN_REPONER=None)
+    anotar('4 sin explicación' in (freno or '') and huella() == limpia, f'sin ACEPTAR_SIN_REPONER no empieza: {freno}')
+    v1, f1 = volver_csv(t, primera[0])
+    motivos = [p for g, p in v1.plan['quedan'] if g['cuenta'] == 'sin explicación'] if hasattr(v1, 'plan') else []
+    anotar(not f1 and v1.guardadas[0] == 4 and v1.codigo == 4 and len(motivos) == 4,
+           f'repone igual las {v1.guardadas[0]} del primero y termina con código {v1.codigo}: {v1.falta or f1} {motivos[:1]}')
+    v2, f2 = volver_csv(t, segunda[0])
+    v3, f3 = volver_csv(t, primera[0])
+    mal = quedo_igual(t, antes, [v1, v2])
+    anotar(not (f2 or f3 or v2.falta or v3.falta) and v2.guardadas[0] == 4 and not v3.guardadas[0] and not mal,
+           f'después el segundo repone 4, y el primero, repetido, ya no tiene nada sin explicar {f2 or f3 or v3.falta} {mal[:3] or ""}')
+    limpiar_tienda(t)
+
+
+def probar_csv_tocado(t):
+    """Filas borradas del final, a mitad de una tanda, y cambios en el medio."""
+    def tocar(ruta, nombre, cambio):
+        destino = ruta.replace('corrida1_', f'{nombre}_')
+        shutil.copy(ruta.replace('_resultado', '_plan'), destino.replace('_resultado', '_plan'))
+        with open(ruta, encoding='utf-8', newline='') as archivo:
+            filas = archivo.read().splitlines(keepends=True)
+        with open(destino, 'w', encoding='utf-8', newline='') as archivo:
+            archivo.write(''.join(cambio(filas)))
+        return destino
+    # Cada tanda son 4 filas «por guardar» y 4 «guardado»; antes van el encabezado y el inicio.
+    for nombre, quedan_, repone in (('sin las dos últimas tandas', 2 + 16, 4), ('cortado a mitad de anotar una tanda, con una cadena entera', 2 + 16 + 3, 5),
+                                    ('sólo con el inicio', 2, 0), ('sin la última tanda ni el cierre', 2 + 24, 6)):
+        una_operacion(t, 8)
+        antes, carpeta = estructura(t), os.path.join(CARPETA, f'tocado_{time.time_ns()}')
+        (entera,) = limpiar_muriendo(t, carpeta, ())
+        corto = tocar(entera[0], 'corto', lambda filas, n=quedan_: filas[:n])
+        os.makedirs(os.path.join(carpeta, 'sola'))
+        solo = shutil.copy(corto, os.path.join(carpeta, 'sola'))
+        shutil.copy(corto.replace('_resultado', '_plan'), os.path.join(carpeta, 'sola'))
+        v, freno = volver_csv(t, solo)
+        anotar(not freno and v.guardadas[0] == repone and v.codigo == 4 and v.plan.get('sin', (0,))[0] == 8 - repone,
+               f'CSV {nombre}: repone {v.guardadas[0]}, deja {v.plan.get("sin", (0,))[0] if hasattr(v, "plan") else "?"} sin '
+               f'explicación, código {v.codigo} {freno or ""}')
+        vv, freno = volver_csv(t, entera[0])
+        mal = quedo_igual(t, antes, [v, vv] if repone else [vv])
+        anotar(not freno and vv.guardadas[0] == 8 - repone and not vv.falta and not mal,
+               f'   y con el CSV entero vuelve el resto ({vv.guardadas[0]}), una sola vez {freno or ""} {mal[:3] or ""}')
+        limpiar_tienda(t)
+    una_operacion(t, 8)
+    (primera, _segunda) = limpiar_muriendo(t, os.path.join(CARPETA, f'tocado_{time.time_ns()}'), ('despues_de_guardar',))
+    limpia = huella()
+    for nombre, cambio in (('fila cambiada en el medio', lambda f: f[:4] + [f[4].replace(',cancelar,', ',bajar,')] + f[5:]),
+                           ('fila sacada del medio', lambda f: f[:4] + f[5:])):
+        _v, freno = volver_csv(t, tocar(primera[0], nombre.split()[1], cambio))
+        anotar('fue cambiado' in (freno or '') and huella() == limpia, f'CSV sin cierre, {nombre}: frena. {freno}')
+    limpiar_tienda(t)
+
+
+def probar_otro_la_cambio(t):
+    """Muere, y sin segunda corrida otra persona cambia una línea a la que no se había llegado."""
+    for que in ('cancela la salida', 'recorta la salida', 'recibe la recepción', 'recorta la que se iba a bajar', 'recibe la que se iba a bajar'):
+        # La última cadena del plan es la que no se alcanza: con preparo de 4, se iba a recortar de 10 a 4.
+        simples(t, 9)
+        prod = producto()
+        rec = linea(operacion(t.tipo_recepcion, t.transito, t.existencias), prod, 10)
+        out = linea(operacion(2, t.salida, t.transito), prod, 10, [rec])
+        if 'bajar' in que:
+            pick = linea(operacion(3, EXISTENCIAS, t.salida), prod, 4, [out])
+            en_wis(pick.picking_id)
+            fechar(pick, VIEJA)
+        fechar(rec | out, VIEJA)
+        cr.commit()
+        antes, carpeta = estructura(t), os.path.join(CARPETA, f'otro_{time.time_ns()}')
+        (primera,) = limpiar_muriendo(t, carpeta, ('despues_de_guardar',), terminar=False)
+        if 'recibe' in que:
+            hacer(rec, 10)
+        elif 'cancela' in que:
+            out._action_cancel()
+        else:
+            out.write({'product_uom_qty': 7})
+        su.flush_all()
+        cr.commit()
+        v, freno = volver_csv(t, primera[0])
+        motivos = [p for g, p in v.plan['quedan'] if g['cuenta'] == 'sin explicación'] if hasattr(v, 'plan') else []
+        mal = set(quedo_igual(t, antes, [v]) if v.guardadas[0] else ['no repuso']) - {out.id, rec.id}
+        mal = {m for m in mal if not (isinstance(m, str) and m.endswith(f'eran {len(antes)}'))}
+        otra, f2 = volver_csv(t, primera[0])
+        anotar(not freno and not f2 and v.guardadas[0] == 4 and v.codigo == 4 and v.plan.get('sin', (0,))[0] == 1 and len(motivos) == 1
+               and ('lo cambió otra persona' in motivos[0]) == ('cancela' not in que) and not mal and not otra.guardadas[0] and otra.codigo == 4,
+               f'muere y otra persona {que}: repone {v.guardadas[0]} de 4, deja esa sola aparte y termina con código {v.codigo} '
+               f'{freno or motivos[:1]} {list(mal)[:3] or ""}')
+        limpiar_tienda(t)
+
+
+def sin_poder_cerrar(c):
+    """El disco se llena justo para el cierre: todo lo anterior queda anotado."""
+    original = c.resultado.escribir_en_disco
+
+    def escribir(datos):
+        if b',cierre,' in datos:
+            raise OSError(errno.ENOSPC, 'No space left on device (simulado)')
+        return original(datos)
+    c.resultado.escribir_en_disco = escribir
+
+
+def resultados(ruta):
+    """{línea: [(resultado, tiene transacción), ...]} de un CSV, en orden."""
+    filas = defaultdict(list)
+    for f in ns['Registro'].leer(ruta):
+        if f['paso'] in ('salida', 'recepcion'):
+            filas[int(f['move_id'])].append((f['resultado'].split(':')[0], bool(f['transaccion'])))
+    return filas
+
+
+def probar_sin_tocar(t):
+    """Lo que el CSV dice que esta corrida salteó, no alcanzó o deshizo, y otra persona cambió."""
+    cancelar = lambda move: (como_otro_usuario(lambda e: e['stock.move'].browse(move.id)._action_cancel()), cr.rollback(),
+                             su.invalidate_all(flush=False))
+
+    def comprobar(que, outs, guardadas, tocada, anotada, limpieza, antes):
+        ruta = juntar(os.path.join(CARPETA, f'tocar_{time.time_ns()}'), limpieza.carpeta_csv, 'corrida1')
+        dijo = resultados(ruta)[tocada.id][-1] if tocada else None
+        v, freno = volver_csv(t, ruta)
+        otra, f2 = volver_csv(t, ruta)
+        suyas = {tocada.id, *antes[tocada.id]['destinos']} if tocada else set()       # al cancelarla, Odoo borra el vínculo
+        mal = [m for m in quedo_igual(t, antes, [v]) if not tocada or m not in suyas
+               and not str(m).endswith(f'eran {len(antes)}')]
+        anotar(sin_cierre(ruta) and dijo == anotada and not freno and not f2 and v.codigo == otra.codigo == 0
+               and v.guardadas[0] == guardadas == limpieza.guardadas[0] and not otra.guardadas[0]
+               and v.plan.get('sin') == (0, 0) and not mal,
+               f'{que}: repone {v.guardadas[0]} de {guardadas}, código {v.codigo} {freno or v.falta or f2 or ""} {dijo or ""} {mal[:3] or ""}')
+        limpiar_tienda(t)
+    # 1. Otra persona cancela una mientras corre: la limpieza la saltea, guarda las otras y no puede cerrar
+    for como in ('muere al terminar', 'disco lleno al cerrar'):
+        outs = simples(t, 6)
+        antes = estructura(t)
+
+        def en_medio(c, punto, tanda):
+            if (punto, tanda) == ('antes_de_bloquear', 1):
+                cancelar(outs[2])
+                if como.startswith('disco'):
+                    sin_poder_cerrar(c)
+            if como.startswith('muere'):
+                morir_en('despues_de_guardar', 3)(c, punto, tanda)
+        limpieza, _f = correr('commit', t.salida, en_medio)
+        comprobar(f'se saltea una que canceló otra persona, y {como}', outs, 5, outs[2],
+                  ('salteado', False), limpieza, antes)
+    # 2. Corta ordenada después de la primera tanda y no puede cerrar; después otra persona cancela una
+    for que, punto_, tocada, anotada in (('a la que no se llegó', 'despues_de_guardar', 4, ('no se llegó', False)),
+                                         ('de la tanda deshecha al cortar', 'antes_de_verificar', 2, ('deshecho', False))):
+        outs = simples(t, 6)
+        antes = estructura(t)
+
+        def cortar(c, punto, tanda):
+            if (punto, tanda) == (punto_, 1 if punto_ == 'despues_de_guardar' else 2):
+                sin_poder_cerrar(c)
+                raise KeyboardInterrupt()
+        limpieza, _f = correr('commit', t.salida, cortar)
+        cancelar(outs[tocada])
+        comprobar(f'corta, no puede cerrar, y otra persona cancela una {que}', outs, 2, outs[tocada], anotada, limpieza, antes)
+    # 3. Al revés: la misma cadena figura como no tocada y además quedó guardada. Vale la transacción
+    outs, veces = simples(t, 6), []
+    antes = estructura(t)
+
+    def repite(c, punto, tanda):                # deshecha por stock nuevo, repetida y guardada; muere en la tanda 2
+        if (punto, tanda) == ('antes_de_guardar', 1) and not veces:
+            veces.append(1)
+            como_otro_usuario(lambda e: e['stock.quant']._update_available_quantity(
+                e['product.product'].browse(outs[0].product_id.id), e['stock.location'].browse(t.salida), 2))
+        morir_en('despues_de_guardar')(c, punto, tanda)
+    limpieza, _f = correr('commit', t.salida, repite)
+    comprobar('tanda deshecha, repetida y guardada en la misma corrida, y muere', outs, 3, None, None, limpieza, antes)
+    for palabra in ('salteado: ya estaba cancelada o hecha', 'no se llegó'):
+        simples(t, 6)
+        antes = estructura(t)
+        limpieza, _f = correr('commit', t.salida, morir_en('despues_de_guardar'))
+        ruta = ruta_resultado(limpieza)
+        filas = ns['Registro'].leer(ruta)       # la limpieza no puede dejarlo así: se arma a mano
+        os.remove(ruta)
+        armado = ns['Registro'](ruta)
+        armado.agregar(filas[:1] + [dict(f, resultado=palabra, transaccion='') for f in filas[1:5]] + filas[1:])
+        armado.cerrar()
+        comprobar(f'CSV armado, dice «{palabra.split(":")[0]}» y después la guarda', None, 4, None, None, limpieza, antes)
+    # 4. Con todo guardado, no puede cerrar
+    simples(t, 6)
+    antes = estructura(t)
+    limpieza, _f = correr('commit', t.salida, lambda c, p, n: sin_poder_cerrar(c) if (p, n) == ('antes_de_bloquear', 1) else None)
+    comprobar('todo guardado y el disco se llena para el cierre', None, 6, None, None, limpieza, antes)
+    simples(t, 4)
+    antes, carpeta = estructura(t), os.path.join(CARPETA, f'final_{time.time_ns()}')
+    codigo = lanzar(t, 'conexion despues_de_guardar', carpeta).wait(300)        # la tanda 2 es la última
+    ruta = glob.glob(os.path.join(carpeta, '*_resultado.csv'))[0]
+    v, freno = volver_csv(t, ruta)
+    mal = quedo_igual(t, antes, [v])
+    anotar(sin_cierre(ruta) and not freno and v.codigo == 0 and v.guardadas[0] == 4 and not mal,
+           f'todo guardado y se pierde la conexión para el cierre (terminó con código {codigo}): repone {v.guardadas[0]} de 4, '
+           f'código {v.codigo} {freno or v.falta} {mal[:3] or ""}')
+    limpiar_tienda(t)
+
+
+def probar_misma_recepcion(t):
+    """La primera muere después de bajar una recepción; la segunda baja la misma."""
+    for orden in ((1, 0), (0, 1, 0)):
+        prod = producto()
+        rec = linea(operacion(t.tipo_recepcion, t.transito, t.existencias), prod, 10)
+        a, b = (linea(operacion(2, t.salida, t.transito), prod, q, [rec]) for q in (6, 4))
+        pick = linea(operacion(3, EXISTENCIAS, t.salida), prod, 4, [b])
+        en_wis(pick.picking_id)
+        fechar(rec | a | b | pick, VIEJA)
+        simples(t, 4)
+        antes, carpeta = estructura(t), os.path.join(CARPETA, f'misma_{time.time_ns()}')
+        (primera,) = limpiar_muriendo(t, carpeta, ('despues_de_guardar',), terminar=False)
+        anular(pick.picking_id)
+        cr.commit()
+        limpieza, _f = correr('commit', t.salida)
+        corridas = [primera, (juntar(carpeta, limpieza.carpeta_csv, 'corrida2'), limpieza.guardadas[0])]
+        vueltas = [volver_csv(t, corridas[i][0]) for i in orden]
+        # El preparo lo anuló WIS en el medio: es lo único que no vuelve.
+        mal = set(quedo_igual(t, antes, [v for v, _f in vueltas])) - {b.id}
+        total, ultima = sum(v.guardadas[0] for v, _f in vueltas), {i: v for i, (v, _f) in zip(orden, vueltas)}
+        anotar(not any(f for _v, f in vueltas) and total == 6 and not any(v.falta for v in ultima.values()) and not mal,
+               f'dos corridas bajaron la misma recepción, vueltas {[i + 1 for i in orden]}: reponen '
+               f'{[v.guardadas[0] for v, _f in vueltas]}, códigos {[v.codigo for v, _f in vueltas]} '
+               f'{[f for _v, f in vueltas if f][:1] or ""} {list(mal)[:3] or ""}')
+        limpiar_tienda(t)
+
+
+def probar_vuelta_muerta(t):
+    """Muere la vuelta atrás, de verdad y simulada, y se retoma con otros CSV pendientes."""
+    for como in ('SIGKILL', *MOMENTOS):
+        una_operacion(t, 12)
+        antes, carpeta = estructura(t), os.path.join(CARPETA, f'vuelta_{time.time_ns()}')
+        corridas = limpiar_muriendo(t, carpeta, ('despues_de_guardar',))        # guarda 4 y después 8
+        if como == 'SIGKILL':
+            conteo = conteo_sql(t.salida)[0]
+            proceso = lanzar(t, 'despues_de_guardar', f'{carpeta}_p', VUELTA_MORIR=corridas[1][0])
+            codigo, repuso = proceso.wait(300), conteo_sql(t.salida)[0] - conteo
+            muerta = f'{carpeta}_p'
+        else:
+            v, _f = volver_csv(t, corridas[1][0], al_llegar=morir_en(como))
+            codigo, repuso, muerta = -9, v.guardadas[0], v.carpeta_csv
+        v1, f1 = volver_csv(t, corridas[0][0])
+        v2, f2 = volver_csv(t, corridas[1][0])
+        filas = [f for f in csv.DictReader(open(glob.glob(os.path.join(muerta, '*vuelta*_resultado.csv'))[0], encoding='utf-8',
+                                                errors='replace')) if f['paso'] in ('salida', 'recepcion')]
+        # Lo que repuso la muerta quedó a lo sumo «por guardar» en su CSV: vale lo que está en la base.
+        cr.execute("""SELECT split_part(d.name, '_', 2)::int AS viejo, d.res_id, m.picking_id FROM ir_model_data d JOIN stock_move m ON m.id = d.res_id
+                       WHERE d.module = '__vuelta_3911__' AND d.model = 'stock.move' AND split_part(d.name, '_', 2) = ANY(%s)""",
+                   [[f['move_id'] for f in filas]])
+        nuevos = {f['res_id']: (f['viejo'], f['picking_id']) for f in cr.dictfetchall()}
+        cr.rollback()
+        ahora = estructura(t, {n: v for n, (v, _p) in nuevos.items()} | reemplazos([v1, v2])[0])
+        esperado = 2 if como == 'antes_de_guardar' else 4
+        anotar(codigo == -9 and repuso == esperado and not (f1 or f2 or v1.falta or v2.falta) and v1.guardadas[0] == 4
+               and v2.guardadas[0] == 8 - repuso and ahora.keys() == antes.keys() and len(ahora) == 24
+               and all(ahora[i]['linea.product_uom_qty'] == antes[i]['linea.product_uom_qty'] and ahora[i]['origenes'] == antes[i]['origenes']
+                       and ahora[i]['destinos'] == antes[i]['destinos'] for i in antes),
+               f'la vuelta del segundo CSV muere ({como}) con {repuso} repuestas; sigue el primero ({v1.guardadas[0]}) y se retoma '
+               f'el segundo ({v2.guardadas[0]}): todo una sola vez {f1 or f2 or v1.falta or v2.falta}')
+        limpiar_tienda(t)
+
+
+def probar_cron_al_retomar(t):
+    for orden in ((0, 1), (1, 0)):
+        op, _sale = una_operacion(t, 8)
+        enviada = linea(op, producto(), 3)
+        envio = linea(operacion(2, t.salida, t.transito), enviada.product_id, 3, [enviada])
+        hacer(envio, 3)
+        envio.write({'date': datetime.now() - timedelta(days=15)})
+        fechar(enviada | envio, VIEJA)
+        cr.commit()
+        antes, carpeta = estructura(t), os.path.join(CARPETA, f'cron_{time.time_ns()}')
+        antes.pop(enviada.id)                   # ésa la recibe el cron
+        (primera,) = limpiar_muriendo(t, carpeta, ('despues_de_guardar',), terminar=False)
+        correr_cron(t)
+        limpieza, _f = correr('commit', t.salida)
+        corridas = [primera, (juntar(carpeta, limpieza.carpeta_csv, 'corrida2'), limpieza.guardadas[0])]
+        correr_cron(t, dias=0)
+        estado_op = op.state
+        volver_todas(t, f'muere, cron 86 ({op.name} en {estado_op}), se retoma, cron 86', antes, corridas, orden)
+        limpiar_tienda(t)
+
+
+def probar_nada_guardado(t):
+    vacia, _f = correr('commit', t.salida)
+    una_operacion(t, 4)
+    sin_tandas, _f = correr('commit', t.salida, morir_en('antes_de_guardar', 1))
+    for nombre, ruta in (('sin nada que limpiar', ruta_resultado(vacia)), ('muerta en la primera tanda', ruta_resultado(sin_tandas))):
+        antes = huella()
+        for modo in ('informe', 'prueba', 'commit'):
+            with contextlib.redirect_stdout(io.StringIO()) as pantalla:
+                v, freno = volver_csv(t, ruta, modo)
+            anotar(not freno and v.codigo == 0 and 'no hay nada para reponer' in pantalla.getvalue() and huella() == antes
+                   and not glob.glob(os.path.join(v.carpeta_csv, '*.csv')),
+                   f'CSV de una limpieza {nombre}, {modo}: dice que no hay nada, código {v.codigo}, sin escribir {freno or ""}')
+    limpiar_tienda(t)
+
+
+def probar_tanda_repetida(t):
+    """La tanda 1 se deshace por stock nuevo y se repite: la misma línea queda en dos transacciones."""
+    outs = simples(t, 6)
+    antes, veces = estructura(t), []
+
+    def llega_stock(_c, punto, tanda):
+        if (punto, tanda) == ('antes_de_guardar', 1) and not veces:
+            veces.append(1)
+            como_otro_usuario(lambda e: e['stock.quant']._update_available_quantity(
+                e['product.product'].browse(outs[0].product_id.id), e['stock.location'].browse(t.salida), 2))
+    limpieza, _f = correr('commit', t.salida, llega_stock)
+    filas = [f for f in csv.DictReader(open(ruta_resultado(limpieza), encoding='utf-8')) if f['paso'] == 'salida' and f['transaccion']]
+    dos_veces = {f['move_id'] for f in filas if len({g['transaccion'] for g in filas if g['move_id'] == f['move_id']}) == 2}
+    primera, f1 = volver_csv(t, ruta_resultado(limpieza))
+    mal = quedo_igual(t, antes, [primera])
+    segunda, f2 = volver_csv(t, ruta_resultado(limpieza))
+    plan = segunda.plan
+    anotar(len(dos_veces) == 1 and not f1 and not primera.falta and primera.guardadas[0] == 5 and not mal,
+           f'tanda deshecha y repetida ({len(dos_veces)} línea en dos transacciones): la vuelta repone {primera.guardadas[0]} de 5 {f1 or primera.falta}')
+    anotar(not f2 and segunda.codigo == 0 and plan['guardado'] == plan['ya'] == (5, 50.0) and not plan['n'],
+           f'   volver otra vez: guardado {plan["guardado"]}, ya repuesto {plan["ya"]}, código {segunda.codigo} {f2 or segunda.falta}')
+    limpiar_tienda(t)
+
+
+class VueltaEnCurso(CorridaVuelta):
+    """La base contesta que las transacciones de la limpieza siguen en curso."""
+
+    def _consultar(self, sql, args=None):
+        return [{'estado': 'in progress'}] if 'txid_status' in sql else super()._consultar(sql, args)
+
+
+def probar_en_curso(t):
+    # Simulada: la tanda 1 quedó guardada y la 2 no, y la base no lo dice de ninguna
+    una_operacion(t, 8)
+    antes, carpeta = estructura(t), os.path.join(CARPETA, f'curso_{time.time_ns()}')
+    (primera,) = limpiar_muriendo(t, carpeta, ('antes_de_guardar',), terminar=False)
+    v, freno = correr('commit', t.salida, clase=VueltaEnCurso, RESULTADO=primera[0])
+    mal = quedo_igual(t, antes, [v])
+    anotar(not freno and v.codigo == 0 and v.guardadas[0] == 2 and v.plan['guardado'][0] == 2 and not mal,
+           f'transacción en curso, sin marca: decide por cómo están las líneas, repone {v.guardadas[0]} de 2 {freno or v.falta} {mal[:3] or ""}')
+    v, freno = correr('commit', t.salida, clase=VueltaEnCurso, RESULTADO=primera[0])
+    anotar(not freno and v.codigo == 0 and v.plan['guardado'] == v.plan['ya'] == (2, 20.0) and not v.guardadas[0],
+           f'transacción en curso, con marca: está repuesta. Guardado {v.plan["guardado"]}, ya {v.plan["ya"]}, código {v.codigo} {freno or v.falta}')
+    limpiar_tienda(t)
+
+    # De verdad: la limpieza dejó de responder antes de guardar la tanda 2, y sigue viva en la base
+    simples(t, 8)
+    antes, carpeta = estructura(t), os.path.join(CARPETA, f'viva_{time.time_ns()}')
+    proceso = lanzar(t, 'congelar antes_de_guardar', carpeta)
+    _pid, estado_ = os.waitpid(proceso.pid, os.WUNTRACED)
+    try:
+        ruta = glob.glob(os.path.join(carpeta, '*_resultado.csv'))[0]
+        with open(ruta, encoding='utf-8') as archivo:
+            transaccion = max(int(f['transaccion']) for f in csv.DictReader(archivo) if f['transaccion'])
+        cr.execute('SELECT txid_status(%s)', [transaccion])
+        dice = cr.fetchone()[0]
+        limpia = huella()
+        frenos = [volver_csv(t, ruta, modo, LIMITE_U=1000, ESPERADO_LINEAS=2, ESPERADO_U=20)[1] for modo in ('prueba', 'commit')]
+        informe, freno = volver_csv(t, ruta, 'informe')
+        anotar(os.WIFSTOPPED(estado_) and dice == 'in progress' and all('candado' in (f or '') for f in frenos) and huella() == limpia,
+               f'la limpieza sigue viva en la base ({dice}): prueba y commit no arrancan. {frenos[1]}')
+        anotar(not freno and informe.plan['n'] == 2 and informe.plan['guardado'][0] == 2,
+               f'   el informe, que no escribe, sí se puede: 2 guardadas y la que está en curso no la cuenta {freno or ""}')
+    finally:
+        os.kill(proceso.pid, signal.SIGKILL)
+        proceso.wait(60)
+    for _i in range(100):                       # hasta que PostgreSQL nota que murió
+        cr.rollback()
+        if not candados():
+            break
+        time.sleep(0.1)
+    v, freno = volver_csv(t, ruta)
+    mal = quedo_igual(t, antes, [v])
+    anotar(not freno and v.codigo == 0 and v.guardadas[0] == 2 and not mal, f'   cuando muere, la vuelta repone sus {v.guardadas[0]} {freno or ""} {mal[:3] or ""}')
+    limpiar_tienda(t)
+
+
+def probar_csv_ajenos(t, otra):
+    """En la carpeta hay de todo: sólo se usa lo de una limpieza guardada de esta tienda."""
+    una_operacion(t, 8)
+    antes, carpeta = estructura(t), os.path.join(CARPETA, f'ajenos_{time.time_ns()}')
+    corridas = limpiar_muriendo(t, carpeta, ('despues_de_guardar',))
+    simples(otra, 2)
+    ajena, _f = correr('commit', otra.salida)
+    juntar(carpeta, ajena.carpeta_csv, 'otra_tienda')
+    juntar(carpeta, correr('prueba', otra.salida)[0].carpeta_csv, 'una_prueba')
+    with open(corridas[1][0], encoding='utf-8', newline='') as archivo:
+        texto = archivo.read()
+    for nombre, contenido in (('basura', '\x00\xff no es nada'), ('vacio', ''), ('de_otra_base', texto.replace(base, 'bots_otra')),
+                              ('no_cierra', texto.replace(',cancelar,', ',bajar,', 1))):
+        with open(os.path.join(carpeta, f'{nombre}_resultado.csv'), 'w', encoding='utf-8', newline='') as archivo:
+            archivo.write(contenido)
+    with contextlib.redirect_stdout(io.StringIO()) as pantalla:
+        informe, freno = volver_csv(t, corridas[0][0], 'informe')
+    texto = pantalla.getvalue()
+    lineas = [l.strip() for l in texto.splitlines() if '_resultado.csv' in l and ('no uso' in l or 'uso ' in l)]
+    anotar(not freno and informe.plan.get('sin') == (0, 0) and 'uso corrida2_resultado.csv: guardó 4 líneas de salida' in texto
+           and all(any(f'{n}_resultado.csv' in l and 'no uso' in l for l in lineas)
+                   for n in ('basura', 'vacio', 'de_otra_base', 'no_cierra', 'otra_tienda', 'una_prueba')),
+           f'CSV ajenos, ilegibles o cambiados: no frenan, se nombran y se ignoran {freno or lineas}')
+    # Con el CSV que explica todo dañado, lo suyo queda sin explicación
+    os.remove(corridas[1][0])
+    informe, freno = volver_csv(t, corridas[0][0], 'informe')
+    anotar(not freno and informe.plan.get('sin') == (4, 40.0), f'   si el único que explica no cierra su cadena, no explica nada {freno or ""}')
+    limpiar_tienda(t)
+    limpiar_tienda(otra)
+
+
+def paso_retomar():
+    tandas_de(2)
+    t, otra = tiendas_limpias(2)
+    print(f'== Limpiezas que mueren y se retoman, en {t.salida}')
+    partes = {
+        'reales2': lambda: probar_muertes_reales(1, lambda _i: ((0, 1), (1, 0))),
+        'reales3': lambda: probar_muertes_reales(2, lambda i: (list(itertools.permutations(range(3)))[i % 6],)),
+        'ordenes': lambda: probar_ordenes(t), 'antes': lambda: probar_volver_antes(t),
+        'carpeta': lambda: probar_otra_carpeta(t), 'tocado': lambda: probar_csv_tocado(t),
+        'otro': lambda: probar_otro_la_cambio(t), 'sintocar': lambda: probar_sin_tocar(t), 'misma': lambda: probar_misma_recepcion(t), 'vuelta': lambda: probar_vuelta_muerta(t),
+        'cron': lambda: probar_cron_al_retomar(t), 'nada': lambda: probar_nada_guardado(t),
+        'repetida': lambda: probar_tanda_repetida(t), 'curso': lambda: probar_en_curso(t), 'ajenos': lambda: probar_csv_ajenos(t, otra)}
+    for nombre in (os.environ.get('PARTES') or ' '.join(partes)).split():
+        try:
+            partes[nombre]()
+        except Exception as error:  # noqa: BLE001 - que una caída no tape a las demás
+            anotar(False, f'{nombre}: se cayó con {type(error).__name__}: {str(error)[:200]}')
+            limpiar_tienda(t)
+    tandas_de(200)
 
 
 # ---------------------------------------------------------------- PASO=muestra
@@ -2890,7 +3599,7 @@ def paso_muestra():
         t.transito, t.tipo_recepcion = cr.fetchone()
         fotos[s] = (t, estructura(t), conteo_por_motivo(s))
     inicio, partes = time.time(), {}
-    if medio == 'tres':
+    if medio in ('tres', 'muertas'):
         for s in salidas:                           # la misma limpieza, en tres corridas y tres CSV
             tandas_de(max(1, sum(1 for f in esperadas if f['accion'] != 'no se toca') // 10))
             ultima = []
@@ -2898,8 +3607,14 @@ def paso_muestra():
             def cortar(_c, punto, tanda):
                 if (punto, tanda) == ('despues_de_guardar', 3):
                     raise KeyboardInterrupt()
-            for al_llegar in (cortar, cortar, None):
+            juntas = os.path.join(CARPETA, f'muertas_{time.time_ns()}')
+            for n_, al_llegar in enumerate((cortar, cortar, None), 1):
+                if medio == 'muertas' and al_llegar:
+                    al_llegar = morir_en('despues_de_guardar', 3)
                 ultima.append(correr('commit', s, al_llegar))
+                if medio == 'muertas':
+                    ultima[-1][0].ruta_junta = juntar(juntas, ultima[-1][0].carpeta_csv, f'corrida{n_}')
+                    assert sin_cierre(ultima[-1][0].ruta_junta) == (n_ < 3)
             partes[s] = [c for c, _f in ultima]
             tandas_de(200)
             anotar(not ultima[-1][1] and all(c.guardadas[0] for c in partes[s]),
@@ -2952,6 +3667,33 @@ def paso_muestra():
            f'{[(m.id - corrimiento, m.quantity, "de", topes[m.id]) for m in recs]}')
     cr.rollback()
     su.invalidate_all(flush=False)
+    hay_esperado = os.path.exists(os.path.join(carpeta, 'esperado_vuelta.csv'))
+
+    def cruzar(vueltas, repuestas=None):
+        """La base contra `esperado_vuelta.csv`, que no sale de estas pruebas. Sin `repuestas`, el archivo entero."""
+        movimientos, _o = reemplazos(vueltas)
+        hoy = {v: n for n, v in movimientos.items()}
+        numeros = lambda texto: sorted(corto(i) for i in (texto or '').split())
+        debe = {corto(f['id']): (
+            float(f['vuelve_a_cantidad']), f['vuelve_a_estado'], float(f['vuelve_a_reservado'] or 0), f['propagate_cancel'],
+            f['procure_method'], numeros(f['origenes']), numeros(f['destinos'])) for f in tabla('esperado_vuelta')}
+        ids = repuestas if repuestas is not None else {i + corrimiento for i in debe}
+        cr.rollback()
+        cr.execute("""SELECT m.id, m.state, m.product_uom_qty::float8 AS pide, COALESCE(m.quantity, 0)::float8 AS reserva,
+                             COALESCE(m.propagate_cancel, false) AS propaga, m.procure_method AS metodo,
+                             ARRAY(SELECT move_orig_id FROM stock_move_move_rel WHERE move_dest_id = m.id) AS origenes,
+                             ARRAY(SELECT move_dest_id FROM stock_move_move_rel WHERE move_orig_id = m.id) AS destinos
+                        FROM stock_move m WHERE m.id = ANY(%s)""", [[hoy.get(i, i) for i in ids]])
+        llevar = lambda ids_: sorted(movimientos.get(i, i) - corrimiento for i in ids_)
+        real = {movimientos.get(f['id'], f['id']) - corrimiento: (
+            f['pide'], f['state'], f['reserva'], str(f['propaga']), f['metodo'], llevar(f['origenes']),
+            llevar(f['destinos'])) for f in cr.dictfetchall()}
+        cr.rollback()
+        comparar('esperado_vuelta.csv' + ('' if repuestas is not None else ' completo'),
+                 'cantidad, estado, reservado, propagate_cancel, método y vínculos',
+                 debe if repuestas is None else {i: v for i, v in debe.items() if i in real}, real)
+        return real
+
     for corrida, _f in corridas:
         if not corrida.guardadas[0]:
             continue
@@ -2959,7 +3701,7 @@ def paso_muestra():
         limpiezas = partes[t.salida][1:] + partes[t.salida][:1]         # en otro orden que el de la ida
         print(f'== Ida y vuelta, Salida {t.salida} {medio}')
         if not medio.startswith('cron'):
-            volver_y_comparar(t, limpiezas, foto_, conteo, decisiones(corrida))
+            volver_y_comparar(t, limpiezas, foto_, conteo, decisiones(corrida), cruzar if hay_esperado else None)
             continue
         hechos = correr_cron(t, dias=0 if medio == 'cron0' else None)
         anotar(bool(hechos), f'el cron 86 tomó {len(hechos)} recepciones de la muestra')
@@ -2978,25 +3720,8 @@ def paso_muestra():
         for i, p in list(en_lista.items())[:40]:
             print(f'      {i}: {p}')
         repuestas = comparar_repuestas(t, 'vuelta después del cron 86', foto_, [corrida], [vuelta])
-        if os.path.exists(os.path.join(carpeta, 'esperado_vuelta.csv')):
-            movimientos, _o = reemplazos([vuelta])
-            hoy = {v: n for n, v in movimientos.items()}
-            cr.execute("""SELECT m.id, m.state, m.product_uom_qty::float8 AS pide, COALESCE(m.quantity, 0)::float8 AS reserva,
-                                 COALESCE(m.propagate_cancel, false) AS propaga, m.procure_method AS metodo,
-                                 ARRAY(SELECT move_orig_id FROM stock_move_move_rel WHERE move_dest_id = m.id) AS origenes,
-                                 ARRAY(SELECT move_dest_id FROM stock_move_move_rel WHERE move_orig_id = m.id) AS destinos
-                            FROM stock_move m WHERE m.id = ANY(%s)""", [[hoy.get(i, i) for i in repuestas]])
-            llevar = lambda ids: sorted(movimientos.get(i, i) - corrimiento for i in ids)
-            real = {movimientos.get(f['id'], f['id']) - corrimiento: (
-                f['pide'], f['state'], f['reserva'], str(f['propaga']), f['metodo'], llevar(f['origenes']),
-                llevar(f['destinos'])) for f in cr.dictfetchall()}
-            cr.rollback()
-            numeros = lambda texto: sorted(corto(i) for i in (texto or '').replace(';', ' ').replace(',', ' ').replace('|', ' ').split())
-            debe = {corto(f['id']): (
-                float(f['vuelve_a_cantidad']), f['vuelve_a_estado'], float(f['vuelve_a_reservado'] or 0), f['propagate_cancel'],
-                f['procure_method'], numeros(f['origenes']), numeros(f['destinos'])) for f in tabla('esperado_vuelta')}
-            comparar('esperado_vuelta.csv', 'lo repuesto (cantidad, estado, reserva, propagate, método y vínculos)',
-                     {i: v for i, v in debe.items() if i in real}, real)
+        if hay_esperado:
+            real = cruzar([vuelta], repuestas)
             de_lista = {corto(f['recepcion_id']) for f in tabla('esperado_vuelta')} - {i for i in real}
             anotar(de_lista == en_lista.keys(), f'todo lo de esperado_vuelta.csv está repuesto o en la lista: {len(de_lista)} recepciones en la lista')
         como_esta = lambda m: (vns['clase'](m.state), m.product_uom_qty)
@@ -3008,7 +3733,7 @@ def paso_muestra():
         anotar(not freno and not otra.guardadas[0], f'repetir la vuelta no repone nada {freno or ""}')
 
 
-PASOS = {'medio': paso_medio, 'casos': paso_casos, 'frenos': paso_frenos, 'cortes': paso_cortes, 'morir': paso_morir, 'volumen': paso_volumen, 'vuelta': paso_vuelta,
+PASOS = {'retomar': paso_retomar, 'medio': paso_medio, 'casos': paso_casos, 'frenos': paso_frenos, 'cortes': paso_cortes, 'morir': paso_morir, 'volumen': paso_volumen, 'vuelta': paso_vuelta,
          'muestra': paso_muestra}
 for paso in os.environ['PASO'].split(','):
     PASOS[paso]()

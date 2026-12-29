@@ -11,15 +11,18 @@ Repone lo que guardó UNA limpieza de UNA tienda, a partir de su `_resultado.csv
     CARPETA         dónde dejar los CSV (/tmp por defecto)
 
   El `_plan.csv` de la misma limpieza tiene que estar al lado. Sólo se usa si el proceso murió de
-  golpe y el CSV quedó sin cierre: todo lo planeado que no figure en el resultado tiene que seguir en
-  la base como antes de la limpieza. Si no, frena.
+  golpe y el CSV quedó sin cierre: lo planeado que no figura en el resultado tiene que seguir en la base
+  como antes, o tener una explicación. La tiene si lo guardó otra limpieza de esta tienda, según los otros
+  `_resultado.csv` **que estén en la misma carpeta**, o si ya lo repuso una vuelta atrás. Lo que no la
+  tiene sale en la lista como «sin explicación»: no impide reponer lo demás, y termina con código 4.
 
   Sólo commit, y todos obligatorios:
     CONFIRMAR       VOLVER-<SUCURSAL>
     LIMITE_U, ESPERADO_LINEAS, ESPERADO_U, MARGEN_PCT, HORA_CORTE: como en la limpieza. Los
                     esperados salen del informe de este mismo script.
-    ACEPTAR_SIN_REPONER   sólo si el informe dice que hay líneas que no se pueden reponer: el número
-                    exacto de líneas de salida. Sin él, commit no empieza.
+    ACEPTAR_SIN_REPONER   sólo si el informe dice que hay líneas que no se pueden reponer, o sin
+                    explicación: el número exacto de líneas de salida, las dos sumadas. Sin él, commit
+                    no empieza.
 
 Lo que se bajó vuelve a su cantidad. Lo cancelado no se puede descancelar: se crea una línea nueva con
 los datos de la cancelada, su grupo, regla, método, `propagate_cancel` y vínculos de los dos lados.
@@ -46,7 +49,8 @@ los datos de la cancelada, su grupo, regla, método, `propagate_cancel` y víncu
   del CSV, y si la salida original fuera nueva no se repone. De la recepción no se mira, como en la
   limpieza: la de una salida vieja puede ser posterior, y conserva su propia fecha.
 
-Una limpieza hecha en varias corridas se vuelve corriendo este script una vez por cada `_resultado.csv`.
+Una limpieza hecha en varias corridas se vuelve corriendo este script una vez por cada `_resultado.csv`,
+también si alguna murió de golpe. Conviene tener los CSV de todas en la misma carpeta, con sus planes.
 Sirve cualquier orden. Si dos corridas bajaron la misma recepción, la primera de las dos no se puede
 reponer hasta volver la segunda: sale en la lista, y se la corre de nuevo después.
 
@@ -55,6 +59,9 @@ Hasta cuándo sirve:
 * **La vuelta de la etapa 1 se hace antes de empezar la etapa 2.** Si cambió el preparo, por la etapa 2 o
   por un aviso de WIS, esa cadena no se repone y sale en la lista. No es una falla.
 * Lo que la tienda ya recibió, o lo que el cron 86 canceló, no se repone: sale en la lista, con cuánto.
+* En un CSV sin cierre, una marca o un CSV de un ciclo anterior (limpiar, volver y limpiar de nuevo) puede
+  explicar una línea que en realidad cambió después. Entonces no sale en la lista ni termina con código 4.
+  Sólo afecta ese aviso, no lo que se repone.
 * Dos búsquedas de respaldo del módulo de WIS, por nombre y por `idPedidoWMS`, no filtran por estado y
   toman la primera operación que encuentran (controllers/controllers.py, en los avisos de preparación,
   despacho y anulación). Ya alcanzan hoy a las salidas; la vuelta atrás no cambia ese riesgo.
@@ -63,8 +70,10 @@ No valida operaciones, no reserva stock, no llama a WIS y no dispara reposición
 pasan por la confirmación de Odoo, se dejan directamente en el estado que tenían.
 
 Código de salida: 0 repuso todo, 2 frenó o se cortó, 3 quedó una tanda sin confirmar en el CSV, 4 terminó
-y algo que guardó la limpieza quedó sin reponer.
+y algo que guardó la limpieza quedó sin reponer, o algo del plan cambió y no tiene explicación.
 """
+import csv
+import glob
 import json
 import os
 import re
@@ -154,39 +163,135 @@ class Vuelta(Limpieza):
                 cadena = cadenas.setdefault((int(f['transaccion']), int(f['cadena'])), {'filas': {}, 'dijo': ''})
                 cadena['filas'][int(f['move_id'])] = f
                 cadena['dijo'] = f['resultado']     # la última palabra del CSV sobre esa tanda
+        self.sin_explicar = []
         if filas[-1]['paso'] != 'cierre':
-            self.completar_sin_cierre(cadenas)
+            # De éstas el CSV ya dice que esta corrida no las tocó, y es lo último que anota de cada una. Un
+            # «deshecho» con transacción no: esa tanda pudo repetirse.
+            self.completar_sin_cierre(cadenas, {
+                int(f['move_id']) for f in lineas if f['resultado'].startswith('salteado')
+                or f['resultado'] in ('no se llegó', 'deshecho') and not f['transaccion']})
         return cadenas
 
-    def completar_sin_cierre(self, cadenas):
-        """Sin cierre no se sabe si el CSV está entero: todo lo planeado que no figure tiene que
-        seguir en la base como antes de la limpieza."""
+    def completar_sin_cierre(self, cadenas, sin_tocar):
+        """Sin cierre no se sabe si el CSV está entero: todo lo planeado que no figure tiene que seguir en la
+        base como antes de la limpieza, o tener explicación: lo guardó otra corrida, o ya lo repuso una
+        vuelta. El resto va a `sin_explicar`, y no impide reponer lo que sí figura.
+
+        `sin_tocar`: las que el CSV dice que esta corrida salteó o no alcanzó. Si alguna además quedó
+        guardada, se repone igual: vale la transacción.
+        """
         plan = re.sub(r'_resultado\.csv$', '_plan.csv', self.ruta)
         if not os.path.isfile(plan):
-            raise Freno(f'al CSV le falta el cierre y no está el plan para completarlo: {plan}')
+            raise Freno(f'al CSV le falta el cierre y no está el plan para completarlo. Copiá al lado el _plan.csv de esa '
+                        f'misma corrida, con este nombre: {plan}')
         decir('>> OJO: al CSV le falta el cierre: la limpieza murió, o está cortado. Lo comparo con su plan')
-        filas = [f for f in Registro.leer(plan) if f['accion'] in ('cancelar', 'bajar')]
+        filas = Registro.leer(plan)
         if {f['corrida'] for f in filas} != {self.origen}:
             raise Freno('el plan es de otra limpieza')
-        anotadas = {i for c in cadenas.values() for i in c['filas']}
-        faltan = {int(f['move_id']): f for f in filas if int(f['move_id']) not in anotadas}
+        planeadas = defaultdict(dict)
+        for f in filas:
+            if f['resultado'] == 'plan, antes de escribir':
+                planeadas[int(f['cadena'])][int(f['move_id'])] = f
+        for clave in list(cadenas):
+            if clave[1] not in planeadas:
+                raise Freno(f'el plan está cortado: no tiene la recepción {clave[1]}, que está en el CSV')
+            if planeadas[clave[1]].keys() - cadenas[clave]['filas'].keys():
+                del cadenas[clave]          # a medias: con lo que hay no se puede reponer entera
+        guardadas = {recepcion for (transaccion, recepcion), cadena in cadenas.items()
+                     if self.consta_guardada(transaccion, cadena) is not False}
+        faltan = {r: {i: f for i, f in cadena.items() if f['accion'] != 'nada'} for r, cadena in planeadas.items()
+                  if r not in guardadas and not sin_tocar & cadena.keys()}
         ahora = {f['id']: f for f in self._consultar("""
-            SELECT id, state, product_uom_qty::float8 AS pedida FROM stock_move WHERE id = ANY(%s)""", [list(faltan)])}
-        tocadas = [i for i, f in faltan.items() if i not in ahora or clase(ahora[i]['state']) != 'abierto'
-                   or abs(ahora[i]['pedida'] - float(f['cantidad_antes'])) > EPS]
-        if tocadas:
-            raise Freno(f'faltan en el CSV {len(tocadas)} líneas del plan que cambiaron en la base: {tocadas[:20]}')
+            SELECT id, state, product_uom_qty::float8 AS pedida FROM stock_move WHERE id = ANY(%s)""",
+                                                     [[i for lineas in faltan.values() for i in lineas]])}
+        cambiadas = {}
+        for recepcion, lineas in faltan.items():
+            cambio = [i for i, f in lineas.items() if i not in ahora or clase(ahora[i]['state']) != 'abierto'
+                      or abs(ahora[i]['pedida'] - float(f['cantidad_antes'])) > EPS]
+            if cambio:
+                cambiadas[recepcion] = sorted(cambio, key=lambda i, de=lineas: de[i]['paso'] != 'salida')
+        if not cambiadas:
+            return
+        explicadas = {int(f['id']) for f in self._consultar("""
+            SELECT split_part(name, '_', 2) AS id FROM ir_model_data
+             WHERE module = %s AND model = 'stock.move' AND split_part(name, '_', 2) = ANY(%s)""",
+                                                            [MODULO_MARCA, [str(i) for c in cambiadas.values() for i in c]])}
+        explicadas |= self.guardadas_por_otras()
+        salidas = lambda recepcion: sum(f['paso'] == 'salida' for f in planeadas[recepcion].values())
+        for recepcion, cambio in cambiadas.items():
+            sin = [i for i in cambio if i not in explicadas]
+            if not sin:
+                continue
+            f, a = faltan[recepcion][sin[0]], ahora.get(sin[0])
+            hoy = f'está en {a["state"]} y pide {a["pedida"]:g}' if a else 'ya no existe'
+            # Como la deja la limpieza: cancelada, o abierta con la cantidad del plan.
+            suya = not a or (a['state'] == 'cancel' if f['accion'] == 'cancelar' else
+                             clase(a['state']) == 'abierto' and abs(a['pedida'] - float(f['cantidad_despues'])) <= EPS)
+            self.sin_explicar.append((recepcion, planeadas[recepcion], (
+                f'sin explicación, no figura en el CSV y cambió en la base: movimiento {sin[0]}, el plan lo tenía '
+                f'pidiendo {float(f["cantidad_antes"]):g} y {hoy}'
+                + ('' if suya else '. La limpieza no lo deja así: lo cambió otra persona o el cron 86'))))
+        aparte = sum(salidas(r) for r, _f, _p in self.sin_explicar)
+        decir(f'   del plan que no figura en este CSV: {sum(map(salidas, cambiadas)) - aparte} líneas las guardó otra '
+              f'limpieza o ya están repuestas; {aparte} sin explicación')
+        if self.sin_explicar:
+            decir(f'   >> juntá en {os.path.dirname(os.path.abspath(self.ruta))} los CSV de TODAS las limpiezas de esta '
+                  f'tienda, y corré de nuevo el informe')
 
-    def quedo_guardada(self, transaccion, cadena, ahora):
-        """True, False o None si no se puede saber. La base manda sobre lo que dice el CSV."""
+    def guardadas_por_otras(self):
+        """Lo que guardaron otras limpiezas de esta tienda, según los CSV que están al lado de éste.
+
+        De un CSV ajeno sólo se usa el número de línea y su transacción: si quedó guardada lo dice la base.
+        """
+        carpeta, guardadas = os.path.dirname(os.path.abspath(self.ruta)), set()
+        decir(f'   busco otras limpiezas de esta tienda en {carpeta}')
+        base = self.identidad()
+        for ruta in sorted(glob.glob(os.path.join(glob.escape(carpeta), '*_resultado.csv'))):
+            if os.path.realpath(ruta) == os.path.realpath(self.ruta):
+                continue
+            nombre = os.path.basename(ruta)
+            try:
+                with open(ruta, encoding='utf-8', errors='replace', newline='') as archivo:
+                    # Primero sólo de quién es: puede haber una de cada tienda, y son grandes.
+                    primera = next(csv.DictReader(archivo), {})
+                inicio = json.loads(primera.get('detalle') or '{}')
+                if primera.get('paso') != 'inicio' or not isinstance(inicio, dict):
+                    raise ValueError('no empieza como un CSV de limpieza')
+                if primera['corrida'] == self.origen:
+                    continue            # una copia de éste mismo
+                if (inicio.get('clase'), inicio.get('modo')) != ('limpieza', 'commit'):
+                    raise ValueError('no es de una limpieza guardada')
+                if (inicio.get('base'), inicio.get('uuid')) != (base['base'], base['uuid']):
+                    raise ValueError('es de otra base')
+                if inicio.get('salida') != self.sucursal:
+                    raise ValueError('es de otra tienda')
+                suyas = defaultdict(lambda: {'dijo': '', 'ids': set(), 'salidas': set()})
+                for f in Registro.leer(ruta):
+                    if f['paso'] in ('salida', 'recepcion') and f['transaccion']:
+                        cadena = suyas[int(f['transaccion']), f['cadena']]
+                        cadena['dijo'] = f['resultado']
+                        cadena['ids'].add(int(f['move_id']))
+                        cadena['salidas'] |= {int(f['move_id'])} if f['paso'] == 'salida' else set()
+            except (OSError, ValueError, KeyError, TypeError, csv.Error, Freno) as error:
+                decir(f'      no uso {nombre}: {error or type(error).__name__}')
+                continue
+            valen = [cadena for (transaccion, _r), cadena in suyas.items() if self.consta_guardada(transaccion, cadena)]
+            decir(f'      uso {nombre}: guardó {sum(len(c["salidas"]) for c in valen)} líneas de salida')
+            guardadas.update(*(c['ids'] for c in valen))
+        return guardadas
+
+    def consta_guardada(self, transaccion, cadena):
+        """True o False si consta, None si no. Manda la base; el CSV vale si ella ya no lo recuerda."""
         if transaccion not in self.transacciones:
             self.transacciones[transaccion] = self._consultar(
                 'SELECT txid_status(%s) AS estado', [transaccion])[0]['estado']
         estado = self.transacciones[transaccion]
         if estado:
-            return estado == 'committed'
-        if cadena['dijo'] in ('guardado', 'deshecho'):  # muy vieja: PostgreSQL ya no lo recuerda
-            return cadena['dijo'] == 'guardado'
+            return {'committed': True, 'aborted': False}.get(estado)
+        return {'guardado': True, 'deshecho': False}.get(cadena['dijo'])
+
+    def deducir_guardada(self, cadena, ahora):
+        """Cuando no consta: cómo están hoy sus líneas. None si tampoco alcanza."""
         como = {True: 0, False: 0}
         for i, f in cadena['filas'].items():
             if f['accion'] != 'nada' and i in ahora:
@@ -323,7 +428,7 @@ class Vuelta(Limpieza):
         ahora = {i: leidas[self.es_hoy(i)] for i in filas if self.es_hoy(i) in leidas}
         # Como en la limpieza: la línea o la operación que tenía entonces. Un saldo posterior no la hace nueva.
         self.nuevas = {f['id'] for f in self._consultar("""
-            SELECT x.id FROM unnest(%s, %s, %s) AS x(id, hoy, op) JOIN stock_move m ON m.id = x.hoy
+            SELECT x.id FROM unnest(%s::int[], %s::int[], %s::int[]) AS x(id, hoy, op) JOIN stock_move m ON m.id = x.hoy
               LEFT JOIN stock_picking p ON p.id = x.op
              WHERE GREATEST(m.create_date, p.create_date) >= %s""", [
                 list(filas), [self.es_hoy(i) for i in filas], [int(f['picking_id']) for f in filas.values()], CORTE])}
@@ -339,8 +444,13 @@ class Vuelta(Limpieza):
         grupos, fuera_de_juego = [], []
         for clave in claves:
             cadena = self.cadenas[clave]
-            guardada, porque, cuenta = self.quedo_guardada(clave[0], cadena, ahora), '', 'no'
-            if any(f'{self.origen}_{i}' in marcas for i in cadena['filas']):
+            guardada, porque, cuenta = self.consta_guardada(clave[0], cadena), '', 'no'
+            repuesta = any(f'{self.origen}_{i}' in marcas for i in cadena['filas'])
+            if guardada is None and not repuesta:
+                guardada = self.deducir_guardada(cadena, ahora)
+            # Primero la transacción: una tanda deshecha y repetida deja la misma línea en dos, y la marca
+            # es de la que quedó.
+            if repuesta and guardada is not False:
                 porque, cuenta = 'ya repuesta', 'ya'
             elif guardada is None:
                 porque = 'no se puede saber si la limpieza la guardó'
@@ -623,10 +733,14 @@ class Vuelta(Limpieza):
         self.cadenas = self.leer_csv()
         grupos, quedan = self.evaluar(list(self.cadenas))
         grupos.sort(key=lambda g: g['salidas'][0]['id'])
+        if self.sin_explicar:           # con la forma de un grupo, para las cuentas y el CSV
+            de_hoy = self.leer_ahora([i for _r, filas, _p in self.sin_explicar for i in filas])
+            quedan += [(dict(self.armar_grupo((0, r), {'filas': filas}, de_hoy), cuenta='sin explicación'), porque)
+                       for r, filas, porque in self.sin_explicar]
         contar = lambda lista: (sum(len(g['salidas']) for g in lista),
                                 round(sum(f['baja_b'] for g in lista for f in g['salidas']), 4))
         lineas, unidades = contar(grupos)
-        ya, no = (contar([g for g, _p in quedan if g['cuenta'] == cual]) for cual in ('ya', 'no'))
+        ya, no, sin = (contar([g for g, _p in quedan if g['cuenta'] == cual]) for cual in ('ya', 'no', 'sin explicación'))
         guardado = lineas + ya[0] + no[0], round(unidades + ya[1] + no[1], 4)
         decir(f'\n== Vuelta atrás · {self.salidas[salida]} (ubicación {salida}) · {self.modo} · '
               f'{self.ahora():%d/%m %H:%M} de Uruguay · limpieza {self.origen}')
@@ -634,6 +748,8 @@ class Vuelta(Limpieza):
         decir(f'   ya estaban repuestas:     {ya[0]:>6} líneas, {ya[1]:g} u.')
         decir(f'   se reponen:               {lineas:>6} líneas, {unidades:g} u., en {len(grupos)} cadenas')
         decir(f'   no se pueden reponer:     {no[0]:>6} líneas, {no[1]:g} u.')
+        if sin[0]:
+            decir(f'   aparte, sin explicación:  {sin[0]:>6} líneas, {sin[1]:g} u.: según este CSV, esta corrida no las guardó')
         motivos = defaultdict(lambda: [0, 0.0])
         for grupo, porque in quedan:
             if grupo['cuenta'] != 'ya':
@@ -642,19 +758,25 @@ class Vuelta(Limpieza):
                 motivos[motivo][1] += sum(f['baja_b'] for f in grupo['salidas'])
         for motivo, (n, u) in sorted(motivos.items()):
             decir(f'      {motivo}: {n} líneas, {u:g} u.')
-        for grupo, porque in [q for q in quedan if q[0]['cuenta'] == 'no'][:30]:
+        for grupo, porque in [q for q in quedan if q[0]['cuenta'] in ('no', 'sin explicación')][:30]:
             decir(f'      · {grupo["salidas"][0]["operacion"]}, {porque}')
         nuevas = sum(1 for destino in self.destinos.values() if not destino)
         decir(f'   operaciones nuevas que haría falta crear: {nuevas}')
         decir(f'   ESPERADO_LINEAS={lineas} ESPERADO_U={unidades:g} LIMITE_U={unidades:g} CONFIRMAR=VOLVER-{salida}'
-              + (f' ACEPTAR_SIN_REPONER={no[0]}' if no[0] else ''))
+              + (f' ACEPTAR_SIN_REPONER={no[0] + sin[0]}' if no[0] + sin[0] else ''))
+        if sin[0]:
+            decir(f'   (ACEPTAR_SIN_REPONER: {no[0]} que no se pueden reponer + {sin[0]} sin explicación)')
         self.plan = {'grupos': grupos, 'quedan': quedan, 'n': lineas, 'u': unidades, 'guardado': guardado, 'ya': ya,
-                     'no': no, 'motivos': {m: tuple(v) for m, v in motivos.items()}}
+                     'no': no, 'sin': sin, 'motivos': {m: tuple(v) for m, v in motivos.items()}}
+        self.repuestas = guardado
+        if not guardado[0] and not sin[0]:
+            decir('   esta limpieza no guardó nada: no hay nada para reponer')
+            return ''
         if self.modo == 'commit':
             self.controlar_conteos(lineas, unidades, unidades)
-            if self.aceptar != no[0]:
-                raise Freno(f'hay {no[0]} líneas guardadas que no se pueden reponer y ACEPTAR_SIN_REPONER dice '
-                            f'{self.aceptar}: mirar la lista del informe')
+            if self.aceptar != no[0] + sin[0]:
+                raise Freno(f'hay {no[0]} líneas guardadas que no se pueden reponer y {sin[0]} sin explicación, y '
+                            f'ACEPTAR_SIN_REPONER dice {self.aceptar}: mirar la lista del informe')
         planes = self.abrir_csv(salida, 'plan')
         self.escribir(planes, self._filas(grupos), 'se repondría')
         for grupo, porque in quedan:
@@ -676,11 +798,13 @@ class Vuelta(Limpieza):
 
     def correr(self):
         super().correr()
-        if self.modo == 'commit' and self.repuestas != self.plan['guardado']:
-            lineas, unidades = self.plan['guardado']
+        (lineas, unidades), sin = self.plan['guardado'], self.plan['sin']
+        if self.modo == 'commit' and (self.repuestas != (lineas, unidades) or sin[0]):
             raise Incompleta(
                 f'la vuelta terminó y quedaron sin reponer {lineas - self.repuestas[0]} líneas, '
-                f'{unidades - self.repuestas[1]:g} u. ({self.aceptar} aceptadas). El porqué de cada una está en los CSV')
+                f'{unidades - self.repuestas[1]:g} u.'
+                + (f', y {sin[0]} sin explicación, {sin[1]:g} u.' if sin[0] else '')
+                + f' ({self.aceptar} aceptadas). El porqué de cada una está en los CSV')
 
 
 if not globals().get('VUELTA_SIN_CORRER'):
